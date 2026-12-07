@@ -20,15 +20,14 @@ x-flink-env: &flink-env
   SCHEMA_REGISTRY_URL: http://schema-registry:8081
   ICEBERG_REST_URI: http://iceberg-rest:8181
   S3_ENDPOINT: http://minio:9000
-  PII_HMAC_KEY: ${PII_HMAC_KEY:-${PII_HASH_SALT:-}}
+  PII_HMAC_KEY: ${PII_HMAC_KEY:?PII_HMAC_KEY is required}
   FLINK_PIPELINE_JARS: ${FLINK_PIPELINE_JARS:-}
   FLINK_JARS_DIR: /opt/flink/usrlib
   PYFLINK_CLIENT_EXECUTABLE: python3
   PYFLINK_PYTHON: python3
 
 services:
-  # Single-broker KRaft deployment for local development.
-  # NOTE: Does not provide broker failover or high availability.
+  # Single-broker KRaft deployment for local development (no broker failover/HA).
   kafka:
     image: confluentinc/cp-kafka:8.2.1
     hostname: kafka
@@ -76,7 +75,6 @@ services:
       - /bin/sh
       - -ec
       - |
-        echo "Ensuring Kafka topic '$${KAFKA_TOPIC}' exists with $${KAFKA_TOPIC_PARTITIONS} partitions..."
         kafka-topics --bootstrap-server kafka:29092 \
           --create --if-not-exists \
           --topic "$${KAFKA_TOPIC}" \
@@ -186,10 +184,10 @@ services:
     networks:
       - fintech_network
 
-  # Official minio/minio and minio/mc Docker Hub repositories were removed upstream;
-  # pgsty/minio and pgsty/mc provide pinned drop-in community rebuilds of MinIO.
+  # MinIO discontinued official pre-built Community Edition Docker Hub/Quay images in Oct 2025.
+  # These pgsty community rebuilds are pinned by immutable SHA-256 digest for reproducibility.
   minio:
-    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
     hostname: minio
     command: server /data --console-address ":9001"
     ports:
@@ -214,7 +212,7 @@ services:
           - warehouse.minio
 
   minio-init:
-    image: pgsty/mc:RELEASE.2026-11-12T00-00-00Z
+    image: pgsty/mc:RELEASE.2026-11-12T00-00-00Z@sha256:13d9d56bbcf9d8cf95876f9b14047cbe3c2d64a44a0db6dee87192eb42659d3f
     depends_on:
       minio:
         condition: service_healthy
@@ -224,7 +222,6 @@ services:
       - /bin/sh
       - -ec
       - |
-        echo "Configuring MinIO buckets..."
         ready=0
         for i in $$(seq 1 30); do
           if mc alias set local http://minio:9000 "$$AWS_ACCESS_KEY_ID" "$$AWS_SECRET_ACCESS_KEY"; then
@@ -233,10 +230,7 @@ services:
           fi
           sleep 3
         done
-        if [ "$$ready" -ne 1 ]; then
-          echo "ERROR: Could not configure MinIO alias after 30 attempts" >&2
-          exit 1
-        fi
+        [ "$$ready" -eq 1 ] || { echo "ERROR: MinIO alias setup failed" >&2; exit 1; }
         mc mb --ignore-existing local/warehouse
         mc anonymous set none local/warehouse
         mc mb --ignore-existing local/flink-checkpoints
@@ -310,7 +304,6 @@ services:
         condition: service_healthy
     working_dir: /workspace/dbt_lakehouse
     environment:
-      DEBIAN_FRONTEND: noninteractive
       DBT_TRINO_HOST: trino
       DBT_TRINO_PORT: 8080
       DBT_TRINO_USER: ${TRINO_USER:-admin}
@@ -326,14 +319,13 @@ services:
     command:
       - >
         python3 ../storage/wait_for_silver.py &&
-        dbt debug --profiles-dir . &&
         dbt run --profiles-dir . --select gold &&
         dbt test --profiles-dir . --select source:silver gold
     networks:
       - fintech_network
 
   iceberg-maintenance:
-    image: python:3.12-slim
+    image: python:3.12.10-slim
     profiles:
       - maintenance
     depends_on:
@@ -343,14 +335,12 @@ services:
     environment:
       TRINO_STATEMENT_URL: http://trino:8080/v1/statement
       TRINO_USER: ${TRINO_USER:-admin}
-      ICEBERG_MAINTENANCE_TABLES: iceberg.bronze.transactions,iceberg.silver.transactions,iceberg.gold.gold_hourly_liquidity,iceberg.gold.gold_fraud_alerts
+      ICEBERG_MAINTENANCE_TABLES: iceberg.bronze.transactions,iceberg.bronze.transactions_rejected,iceberg.silver.transactions,iceberg.gold.gold_fraud_alerts,iceberg.gold.gold_hourly_transaction_metrics
       ICEBERG_MAINTENANCE_FILE_SIZE_THRESHOLD: 128MB
       ICEBERG_MAINTENANCE_RETENTION_THRESHOLD: 7d
       ICEBERG_MAINTENANCE_ORPHAN_RETENTION_THRESHOLD: 7d
-      ICEBERG_MAINTENANCE_ENABLE_ORPHAN_CLEANUP: "false"
+      ICEBERG_MAINTENANCE_ENABLE_ORPHAN_CLEANUP: ${ICEBERG_MAINTENANCE_ENABLE_ORPHAN_CLEANUP:-false}
       ICEBERG_MAINTENANCE_RETAIN_LAST: 10
-      ICEBERG_MAINTENANCE_LOOP: "false"
-      ICEBERG_MAINTENANCE_INTERVAL_SECONDS: 3600
     volumes:
       - ..:/workspace:ro
     entrypoint: ["python", "storage/iceberg_maintenance.py"]
@@ -358,9 +348,7 @@ services:
       - fintech_network
 
   trino:
-    # WARNING: No authentication configured. DO NOT expose port 8080 in
-    # production. Use Trino's PASSWORD or OAUTH2 authentication and set
-    # ICEBERG_SECURITY_MODE=SYSTEM in the deployment configuration.
+    # Local development only (ALLOW_ALL, unauthenticated). Never expose port 8080 externally.
     image: trinodb/trino:481
     hostname: trino
     depends_on:

@@ -4,135 +4,121 @@ sources:
   - name: silver
     database: "{{ env_var('DBT_TRINO_CATALOG', 'iceberg') }}"
     schema: silver
-    description: Clean, deduplicated, masked transaction stream produced by PyFlink.
+    description: Deduplicated, HMAC-pseudonymized transaction table maintained by PyFlink Iceberg v2 upserts.
     tables:
       - name: transactions
-        description: Silver transaction fact stream partitioned by event time.
+        description: Unpartitioned Iceberg v2 Silver transaction table keyed on transaction_id.
         columns:
           - name: transaction_id
-            tests:
+            data_tests:
               - not_null
               - unique
           - name: event_time
-            tests:
+            data_tests:
               - not_null
           - name: event_time_epoch_us
-            tests:
+            data_tests:
               - not_null
           - name: amount
-            tests:
+            data_tests:
               - not_null
           - name: currency
-            tests:
+            data_tests:
               - not_null
               - accepted_values:
-                  values: ["USD", "THB", "EUR", "SGD", "JPY"]
+                  arguments:
+                    values: ["USD", "THB", "EUR", "SGD", "JPY"]
           - name: account_id
-            tests:
+            data_tests:
               - not_null
           - name: device_id
-            tests:
-              - not_null
-          - name: year
-            tests:
-              - not_null
-          - name: month
-            tests:
-              - not_null
-          - name: day
-            tests:
-              - not_null
-          - name: hour
-            tests:
+            data_tests:
               - not_null
 
 models:
-  - name: gold_hourly_liquidity
-    description: Hourly transaction liquidity summary by event-time bucket and currency.
+  - name: gold_hourly_transaction_metrics
+    description: Hourly UTC transaction metrics aggregated per currency without cross-currency monetary summation.
     columns:
-      - name: hourly_liquidity_key
-        description: Stable analytical key built from hour bucket and currency.
-        tests:
+      - name: hourly_metric_key
+        description: Stable UTC key formatted as YYYY-MM-DDTHH:00:00Z|CURRENCY.
+        data_tests:
           - not_null
           - unique
-      - name: hour_bucket
-        tests:
+      - name: event_hour_utc
+        data_tests:
           - not_null
       - name: currency
-        tests:
+        data_tests:
           - not_null
           - accepted_values:
-              values: ["USD", "THB", "EUR", "SGD", "JPY"]
+              arguments:
+                values: ["USD", "THB", "EUR", "SGD", "JPY"]
       - name: transaction_count
-        tests:
+        data_tests:
           - not_null
-      - name: suspicious_transaction_count
-        tests:
+      - name: total_transaction_amount
+        data_tests:
           - not_null
-      - name: total_amount
-        tests:
+      - name: avg_transaction_amount
+        data_tests:
           - not_null
-      - name: net_amount
-        tests:
+      - name: flagged_transaction_count
+        data_tests:
           - not_null
-      - name: year
-        tests:
-          - not_null
-      - name: month
-        tests:
-          - not_null
-      - name: day
-        tests:
-          - not_null
-      - name: hour
-        tests:
+      - name: flagged_transaction_rate
+        data_tests:
           - not_null
 
   - name: gold_fraud_alerts
-    description: Suspicious transactions and high-risk threshold breaches for alerting.
+    description: Synthetic currency-specific fraud rule alerts separated from simulator-generated suspicious labels.
     columns:
-      - name: fraud_alert_key
-        description: Stable analytical key built from transaction id and event timestamp.
-        tests:
+      - name: transaction_id
+        data_tests:
           - not_null
           - unique
-      - name: transaction_id
-        tests:
-          - not_null
       - name: account_id
-        tests:
+        data_tests:
           - not_null
       - name: device_id
-        tests:
+        data_tests:
           - not_null
-      - name: alert_reason
-        tests:
+      - name: amount
+        data_tests:
+          - not_null
+      - name: currency
+        data_tests:
           - not_null
           - accepted_values:
-              values:
-                - SIMULATOR_FLAG
-                - HIGH_AMOUNT_HIGH_RISK_LOCATION
-                - HIGH_AMOUNT
-                - ELEVATED_AMOUNT_HIGH_RISK_LOCATION
-                - RISK_RULE_MATCH
-      - name: amount
-        tests:
-          - not_null
+              arguments:
+                values: ["USD", "THB", "EUR", "SGD", "JPY"]
       - name: event_time
-        tests:
+        data_tests:
           - not_null
-      - name: event_time_epoch_us
-        tests:
+      - name: event_hour_utc
+        data_tests:
           - not_null
-      - name: year
-        tests:
+      - name: is_simulator_flagged
+        data_tests:
           - not_null
-      - name: month
-        tests:
+      - name: fraud_rule_matched
+        data_tests:
           - not_null
-      - name: day
-        tests:
+      - name: fraud_rule_reason
+        data_tests:
           - not_null
-      - name: hour
-        tests:
+          - accepted_values:
+              arguments:
+                values:
+                  - HIGH_AMOUNT_HIGH_RISK_LOCATION
+                  - HIGH_AMOUNT
+                  - ELEVATED_AMOUNT_HIGH_RISK_LOCATION
+                  - NONE
+      - name: alert_source
+        data_tests:
           - not_null
+          - accepted_values:
+              arguments:
+                values:
+                  - RULE_AND_SIMULATOR
+                  - RULE_ONLY
+                  - SIMULATOR_ONLY

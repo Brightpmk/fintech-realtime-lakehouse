@@ -1,8 +1,8 @@
-"""Minimal stdlib HTTP client for Trino's /v1/statement protocol.
+"""Minimal stdlib HTTP client and shared utilities for Trino's /v1/statement API.
 
-Shared by storage initialization, Silver readiness checks, maintenance scripts,
-and smoke tests so all callers handle pagination, row accumulation, SQL errors,
-and timeouts consistently without requiring external Python packages.
+Kept dependency-free so lightweight containers (such as iceberg-maintenance on
+python:3.12-slim) and host scripts share identical pagination, error handling,
+SQL validation, and env-parsing behavior.
 """
 
 from __future__ import annotations
@@ -24,11 +24,11 @@ class TrinoError(RuntimeError):
 
 
 class TrinoConnectionError(TrinoError):
-    """Raised when Trino cannot be reached or times out on HTTP I/O."""
+    """Raised when Trino cannot be reached or returns a transient 502/503/504."""
 
 
 class TrinoHTTPError(TrinoError):
-    """Raised when Trino responds with a non-2xx HTTP status code."""
+    """Raised when Trino returns a non-retryable non-2xx HTTP status code."""
 
     def __init__(self, status_code: int, message: str) -> None:
         super().__init__(f"Trino HTTP {status_code}: {message}")
@@ -36,7 +36,7 @@ class TrinoHTTPError(TrinoError):
 
 
 class TrinoQueryError(TrinoError):
-    """Raised when Trino reports a SQL execution error or failed query state."""
+    """Raised when Trino reports a SQL execution error or FAILED/CANCELED state."""
 
     def __init__(
         self,
@@ -58,8 +58,6 @@ class TrinoTimeoutError(TrinoError):
 
 @dataclass(frozen=True)
 class TrinoResult:
-    """Accumulated result of a completed Trino SQL statement."""
-
     columns: list[dict[str, Any]] = field(default_factory=list)
     rows: list[list[Any]] = field(default_factory=list)
     query_id: str | None = None
@@ -68,8 +66,6 @@ class TrinoResult:
 
 @dataclass(frozen=True)
 class TrinoConfig:
-    """Connection and retry settings for the Trino REST client."""
-
     statement_url: str = "http://localhost:8080/v1/statement"
     user: str = "admin"
     catalog: str = "iceberg"
@@ -83,91 +79,51 @@ class TrinoConfig:
     statement_retry_delay_seconds: float = 2.0
 
     @classmethod
-    def from_env(
-        cls,
-        *,
-        source: str = "fintech-lakehouse",
-        ready_attempts_env: str = "TRINO_READY_RETRY_ATTEMPTS",
-        ready_delay_env: str = "TRINO_READY_RETRY_DELAY_SECONDS",
-        stmt_attempts_env: str = "TRINO_STATEMENT_RETRY_ATTEMPTS",
-        stmt_delay_env: str = "TRINO_STATEMENT_RETRY_DELAY_SECONDS",
-    ) -> "TrinoConfig":
+    def from_env(cls, *, source: str = "fintech-lakehouse") -> "TrinoConfig":
         return cls(
             statement_url=os.getenv("TRINO_STATEMENT_URL", cls.statement_url),
             user=os.getenv("TRINO_USER", cls.user),
             catalog=os.getenv("TRINO_CATALOG", cls.catalog),
             source=source,
-            request_timeout_seconds=max(
-                1.0,
-                _env_float("TRINO_REQUEST_TIMEOUT_SECONDS", cls.request_timeout_seconds),
-            ),
-            query_timeout_seconds=max(
-                1.0,
-                _env_float("TRINO_QUERY_TIMEOUT_SECONDS", cls.query_timeout_seconds),
-            ),
-            poll_interval_seconds=max(
-                0.01,
-                _env_float("TRINO_POLL_INTERVAL_SECONDS", cls.poll_interval_seconds),
-            ),
-            ready_retry_attempts=max(
-                1,
-                _env_int(ready_attempts_env, cls.ready_retry_attempts),
-            ),
-            ready_retry_delay_seconds=max(
-                0.1,
-                _env_float(ready_delay_env, cls.ready_retry_delay_seconds),
-            ),
-            statement_retry_attempts=max(
-                1,
-                _env_int(stmt_attempts_env, cls.statement_retry_attempts),
-            ),
-            statement_retry_delay_seconds=max(
-                0.1,
-                _env_float(stmt_delay_env, cls.statement_retry_delay_seconds),
-            ),
+            request_timeout_seconds=max(1.0, env_float("TRINO_REQUEST_TIMEOUT_SECONDS", cls.request_timeout_seconds)),
+            query_timeout_seconds=max(1.0, env_float("TRINO_QUERY_TIMEOUT_SECONDS", cls.query_timeout_seconds)),
+            poll_interval_seconds=max(0.01, env_float("TRINO_POLL_INTERVAL_SECONDS", cls.poll_interval_seconds)),
+            ready_retry_attempts=max(1, env_int("TRINO_READY_RETRY_ATTEMPTS", cls.ready_retry_attempts)),
+            ready_retry_delay_seconds=max(0.1, env_float("TRINO_READY_RETRY_DELAY_SECONDS", cls.ready_retry_delay_seconds)),
+            statement_retry_attempts=max(1, env_int("TRINO_STATEMENT_RETRY_ATTEMPTS", cls.statement_retry_attempts)),
+            statement_retry_delay_seconds=max(0.1, env_float("TRINO_STATEMENT_RETRY_DELAY_SECONDS", cls.statement_retry_delay_seconds)),
         )
 
 
 class TrinoClient:
-    """Executes SQL statements over Trino's HTTP statement protocol."""
+    """Executes SQL statements over Trino's HTTP /v1/statement protocol."""
 
     def __init__(self, config: TrinoConfig) -> None:
         self.config = config
 
-    def execute(
-        self,
-        sql: str,
-        *,
-        query_timeout_seconds: float | None = None,
-    ) -> TrinoResult:
+    def execute(self, sql: str, *, query_timeout_seconds: float | None = None) -> TrinoResult:
         """Execute one SQL statement and accumulate rows across all nextUri pages."""
 
-        timeout = (
-            self.config.query_timeout_seconds
-            if query_timeout_seconds is None
-            else max(0.1, query_timeout_seconds)
-        )
+        timeout = self.config.query_timeout_seconds if query_timeout_seconds is None else max(0.1, query_timeout_seconds)
         deadline = time.monotonic() + timeout
 
         response = self._request(self.config.statement_url, sql.encode("utf-8"))
         self._raise_for_trino_error(response)
 
-        columns: list[dict[str, Any]] = list(response.get("columns") or [])
-        rows: list[list[Any]] = list(response.get("data") or [])
+        columns = list(response.get("columns") or [])
+        rows = list(response.get("data") or [])
         query_id: str | None = response.get("id")
-        state: str | None = _extract_state(response)
+        state = _extract_state(response)
 
         next_uri = response.get("nextUri")
         while next_uri:
             if time.monotonic() >= deadline:
                 raise TrinoTimeoutError(
-                    f"Trino query {query_id or 'unknown'} timed out after {timeout:.1f}s "
-                    f"(last state={state or 'UNKNOWN'})"
+                    f"Trino query {query_id or 'unknown'} timed out after {timeout:.1f}s (state={state or 'UNKNOWN'})"
                 )
             time.sleep(self.config.poll_interval_seconds)
             response = self._request(next_uri)
             self._raise_for_trino_error(response)
-
             if response.get("columns"):
                 columns = list(response["columns"])
             if response.get("data"):
@@ -180,29 +136,18 @@ class TrinoClient:
         return TrinoResult(columns=columns, rows=rows, query_id=query_id, state=state)
 
     def execute_with_retry(self, sql: str) -> TrinoResult:
-        """Execute a statement with bounded retries for startup or transient errors."""
-
         last_error: Exception | None = None
         for attempt in range(1, self.config.statement_retry_attempts + 1):
             try:
                 return self.execute(sql)
             except TrinoError as exc:
                 last_error = exc
-                LOGGER.warning(
-                    "Trino statement failed on attempt %s/%s: %s",
-                    attempt,
-                    self.config.statement_retry_attempts,
-                    exc,
-                )
+                LOGGER.warning("Trino statement failed (%s/%s): %s", attempt, self.config.statement_retry_attempts, exc)
                 if attempt < self.config.statement_retry_attempts:
                     time.sleep(self.config.statement_retry_delay_seconds)
-        raise TrinoError(
-            f"Trino statement failed after {self.config.statement_retry_attempts} attempt(s)"
-        ) from last_error
+        raise TrinoError(f"Trino statement failed after {self.config.statement_retry_attempts} attempt(s)") from last_error
 
     def wait_until_ready(self) -> None:
-        """Poll Trino until the configured Iceberg catalog is queryable."""
-
         catalog = sql_identifier(self.config.catalog)
         last_error: Exception | None = None
         for attempt in range(1, self.config.ready_retry_attempts + 1):
@@ -212,18 +157,11 @@ class TrinoClient:
                 return
             except TrinoError as exc:
                 last_error = exc
-                LOGGER.warning(
-                    "Waiting for Trino catalog '%s' (%s/%s): %s",
-                    catalog,
-                    attempt,
-                    self.config.ready_retry_attempts,
-                    exc,
-                )
+                LOGGER.warning("Waiting for Trino catalog '%s' (%s/%s): %s", catalog, attempt, self.config.ready_retry_attempts, exc)
                 if attempt < self.config.ready_retry_attempts:
                     time.sleep(self.config.ready_retry_delay_seconds)
         raise TrinoConnectionError(
-            f"Trino catalog '{catalog}' did not become ready after "
-            f"{self.config.ready_retry_attempts} attempt(s)"
+            f"Trino catalog '{catalog}' did not become ready after {self.config.ready_retry_attempts} attempt(s)"
         ) from last_error
 
     def _request(self, url: str, data: bytes | None = None) -> dict[str, Any]:
@@ -235,18 +173,10 @@ class TrinoClient:
         if data is not None:
             headers["Content-Type"] = "text/plain"
 
-        req = urllib.request.Request(
-            url,
-            data=data,
-            headers=headers,
-            method="POST" if data is not None else "GET",
-        )
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
         try:
-            with urllib.request.urlopen(
-                req,
-                timeout=self.config.request_timeout_seconds,
-            ) as resp:
-                raw_body = resp.read().decode("utf-8")
+            with urllib.request.urlopen(req, timeout=self.config.request_timeout_seconds) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace").strip()
             if exc.code in {502, 503, 504}:
@@ -254,9 +184,6 @@ class TrinoClient:
             raise TrinoHTTPError(exc.code, body) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise TrinoConnectionError(f"Unable to reach Trino at {url}: {exc}") from exc
-
-        try:
-            payload = json.loads(raw_body)
         except json.JSONDecodeError as exc:
             raise TrinoError(f"Invalid JSON payload from Trino at {url}: {exc}") from exc
 
@@ -275,38 +202,39 @@ class TrinoClient:
                 error_code=error.get("errorCode"),
                 query_id=query_id,
             )
-
         state = _extract_state(response)
         if state in {"FAILED", "CANCELED"}:
-            raise TrinoQueryError(
-                error_name=state,
-                message=f"Trino query ended in state {state} without error details",
-                query_id=query_id,
-            )
+            raise TrinoQueryError(state, f"Trino query ended in state {state} without error details", query_id=query_id)
 
 
 def compact_sql(sql: str) -> str:
-    """Collapse whitespace for concise log messages."""
-
     return " ".join(sql.split())
 
 
 def sql_identifier(value: str) -> str:
-    """Validate an unquoted SQL identifier consisting of ASCII alphanumerics and underscores."""
-
     if not value or not value.replace("_", "").isalnum() or value[0].isdigit():
         raise ValueError(f"Unsafe SQL identifier: {value!r}")
     return value
 
 
-def _extract_state(response: dict[str, Any]) -> str | None:
-    stats = response.get("stats")
-    if isinstance(stats, dict) and stats.get("state"):
-        return str(stats["state"])
-    return None
+def validate_qualified_table(table_name: str) -> str:
+    parts = table_name.split(".")
+    if len(parts) != 3:
+        raise ValueError(f"Table must be fully qualified as catalog.schema.table: {table_name!r}")
+    for part in parts:
+        sql_identifier(part)
+    return table_name
 
 
-def _env_int(name: str, default: int) -> int:
+def configure_logging(level: str | None = None) -> None:
+    resolved = (level or os.getenv("LOG_LEVEL", "INFO")).upper()
+    logging.basicConfig(
+        level=getattr(logging, resolved, logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+
+
+def env_int(name: str, default: int) -> int:
     raw = os.getenv(name)
     if raw is None:
         return default
@@ -317,7 +245,7 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-def _env_float(name: str, default: float) -> float:
+def env_float(name: str, default: float) -> float:
     raw = os.getenv(name)
     if raw is None:
         return default
@@ -326,3 +254,15 @@ def _env_float(name: str, default: float) -> float:
     except ValueError:
         LOGGER.warning("Invalid float for %s=%r; using default %s", name, raw, default)
         return default
+
+
+def env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def _extract_state(response: dict[str, Any]) -> str | None:
+    stats = response.get("stats")
+    return str(stats["state"]) if isinstance(stats, dict) and stats.get("state") else None

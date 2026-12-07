@@ -38,22 +38,16 @@ class JobConfig:
     table_state_ttl: str = "1 h"
     restart_attempts: int = 3
     restart_delay_seconds: int = 5
-    wait_for_job: bool = False
     log_level: str = "INFO"
 
     @classmethod
     def from_env(cls) -> "JobConfig":
-        """Create a validated JobConfig from environment variables.
-
-        Validates that ``PII_HMAC_KEY`` (or legacy ``PII_HASH_SALT``) is present
-        and strong without storing the secret value on JobConfig or forwarding
-        it into Flink SQL or serialized Flink Configuration objects.
-        """
+        """Validate required secrets without storing PII_HMAC_KEY on JobConfig."""
 
         source_topic = os.getenv("KAFKA_TOPIC", cls.source_topic)
         s3_access_key_id = os.getenv("AWS_ACCESS_KEY_ID")
         s3_secret_access_key = os.getenv("AWS_SECRET_ACCESS_KEY")
-        hmac_key = os.getenv("PII_HMAC_KEY") or os.getenv("PII_HASH_SALT")
+        hmac_key = os.getenv("PII_HMAC_KEY")
 
         if not s3_access_key_id:
             raise ValueError("AWS_ACCESS_KEY_ID environment variable is required")
@@ -69,66 +63,32 @@ class JobConfig:
 
         return cls(
             job_name=os.getenv("FLINK_JOB_NAME", cls.job_name).strip() or cls.job_name,
-            kafka_bootstrap_servers=os.getenv(
-                "KAFKA_BOOTSTRAP_SERVERS",
-                cls.kafka_bootstrap_servers,
-            ),
-            schema_registry_url=os.getenv(
-                "SCHEMA_REGISTRY_URL",
-                cls.schema_registry_url,
-            ),
+            kafka_bootstrap_servers=os.getenv("KAFKA_BOOTSTRAP_SERVERS", cls.kafka_bootstrap_servers),
+            schema_registry_url=os.getenv("SCHEMA_REGISTRY_URL", cls.schema_registry_url),
             source_topic=source_topic,
-            schema_registry_subject=os.getenv(
-                "SCHEMA_REGISTRY_SUBJECT",
-                f"{source_topic}-value",
-            ),
+            schema_registry_subject=os.getenv("SCHEMA_REGISTRY_SUBJECT", f"{source_topic}-value"),
             consumer_group_id=os.getenv("FLINK_CONSUMER_GROUP_ID", cls.consumer_group_id),
             startup_mode=os.getenv("FLINK_STARTUP_MODE", cls.startup_mode),
-            iceberg_catalog_name=os.getenv(
-                "ICEBERG_CATALOG_NAME",
-                cls.iceberg_catalog_name,
-            ),
+            iceberg_catalog_name=os.getenv("ICEBERG_CATALOG_NAME", cls.iceberg_catalog_name),
             iceberg_rest_uri=os.getenv("ICEBERG_REST_URI", cls.iceberg_rest_uri),
             iceberg_warehouse=os.getenv("ICEBERG_WAREHOUSE", cls.iceberg_warehouse),
-            s3_endpoint=os.getenv(
-                "S3_ENDPOINT",
-                os.getenv("MINIO_ENDPOINT", cls.s3_endpoint),
-            ),
+            s3_endpoint=os.getenv("S3_ENDPOINT", cls.s3_endpoint),
             s3_access_key_id=s3_access_key_id,
             s3_secret_access_key=s3_secret_access_key,
             s3_region=os.getenv("AWS_REGION", cls.s3_region),
-            checkpoint_interval_ms=max(
-                1_000,
-                _int_env("FLINK_CHECKPOINT_INTERVAL_MS", cls.checkpoint_interval_ms),
-            ),
-            checkpoint_min_pause_ms=max(
-                0,
-                _int_env("FLINK_CHECKPOINT_MIN_PAUSE_MS", cls.checkpoint_min_pause_ms),
-            ),
-            checkpoint_timeout_ms=max(
-                10_000,
-                _int_env("FLINK_CHECKPOINT_TIMEOUT_MS", cls.checkpoint_timeout_ms),
-            ),
+            checkpoint_interval_ms=max(1_000, _int_env("FLINK_CHECKPOINT_INTERVAL_MS", cls.checkpoint_interval_ms)),
+            checkpoint_min_pause_ms=max(0, _int_env("FLINK_CHECKPOINT_MIN_PAUSE_MS", cls.checkpoint_min_pause_ms)),
+            checkpoint_timeout_ms=max(10_000, _int_env("FLINK_CHECKPOINT_TIMEOUT_MS", cls.checkpoint_timeout_ms)),
             checkpoint_dir=os.getenv("FLINK_CHECKPOINT_DIR", cls.checkpoint_dir),
             rocksdb_local_dir=os.getenv("FLINK_ROCKSDB_LOCAL_DIR", cls.rocksdb_local_dir),
             parallelism=max(1, _int_env("FLINK_PARALLELISM", cls.parallelism)),
             pipeline_jars=(
-                _normalize_pipeline_jars(
-                    os.getenv("FLINK_PIPELINE_JARS")
-                    or os.getenv("PYFLINK_PIPELINE_JARS")
-                    or os.getenv("FLINK_CONNECTOR_JARS")
-                )
-                or _discover_pipeline_jars(
-                    Path(os.getenv("FLINK_JARS_DIR", "/opt/flink/usrlib"))
-                )
+                _normalize_pipeline_jars(os.getenv("FLINK_PIPELINE_JARS"))
+                or _discover_pipeline_jars(Path(os.getenv("FLINK_JARS_DIR", "/opt/flink/usrlib")))
             ),
             table_state_ttl=os.getenv("FLINK_TABLE_STATE_TTL", cls.table_state_ttl),
             restart_attempts=max(0, _int_env("FLINK_RESTART_ATTEMPTS", cls.restart_attempts)),
-            restart_delay_seconds=max(
-                1,
-                _int_env("FLINK_RESTART_DELAY_SECONDS", cls.restart_delay_seconds),
-            ),
-            wait_for_job=_bool_env("FLINK_WAIT_FOR_JOB", cls.wait_for_job),
+            restart_delay_seconds=max(1, _int_env("FLINK_RESTART_DELAY_SECONDS", cls.restart_delay_seconds)),
             log_level=os.getenv("LOG_LEVEL", cls.log_level),
         )
 
@@ -136,24 +96,17 @@ class JobConfig:
 def _normalize_pipeline_jars(raw_value: str | None) -> str | None:
     if not raw_value:
         return None
-
-    normalized: list[str] = []
-    for value in raw_value.replace(",", ";").split(";"):
-        jar = value.strip()
-        if not jar:
-            continue
-        if "://" in jar:
-            normalized.append(jar)
-        else:
-            normalized.append(Path(jar).expanduser().resolve().as_uri())
-
+    normalized = [
+        jar if "://" in jar else Path(jar).expanduser().resolve().as_uri()
+        for jar in (v.strip() for v in raw_value.replace(",", ";").split(";"))
+        if jar
+    ]
     return ";".join(normalized) if normalized else None
 
 
 def _discover_pipeline_jars(jars_dir: Path) -> str | None:
-    if not jars_dir.exists() or not jars_dir.is_dir():
+    if not jars_dir.is_dir():
         return None
-
     jar_uris = [jar.resolve().as_uri() for jar in sorted(jars_dir.glob("*.jar"))]
     return ";".join(jar_uris) if jar_uris else None
 
@@ -167,18 +120,3 @@ def _int_env(name: str, default: int) -> int:
     except ValueError:
         LOGGER.warning("Invalid integer for %s=%r; using default %s", name, value, default)
         return default
-
-
-def _bool_env(name: str, default: bool) -> bool:
-    value = os.getenv(name)
-    if value is None:
-        return default
-
-    normalized = value.strip().lower()
-    if normalized in {"1", "true", "t", "yes", "y", "on"}:
-        return True
-    if normalized in {"0", "false", "f", "no", "n", "off"}:
-        return False
-
-    LOGGER.warning("Invalid boolean for %s=%r; using default %s", name, value, default)
-    return default

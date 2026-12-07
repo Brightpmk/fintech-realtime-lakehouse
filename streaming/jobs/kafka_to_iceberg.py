@@ -1,23 +1,22 @@
 """PyFlink streaming ingestion job: Kafka Avro transactions into Iceberg Bronze & Silver.
 
 Semantics:
-- Bronze (``iceberg.bronze.transactions``): append-only history of all successfully
-  Avro-decoded Kafka events (including duplicates and business-invalid events) with
-  Kafka partition, offset, and broker timestamp metadata.
-- Rejected (``iceberg.bronze.transactions_rejected``): all business-invalid decoded
+- Bronze (``iceberg.bronze.transactions``): append-only history of all Avro-decoded
+  Kafka events (including duplicates and business-invalid records) with Kafka
+  partition, offset, and broker timestamp metadata, using Iceberg hidden daily
+  partitioning on ``event_time``.
+- Rejected (``iceberg.bronze.transactions_rejected``): business-invalid decoded
   events with explicit ``reject_reason`` and Kafka source metadata.
-- Malformed wire-level Avro: Flink's ``avro-confluent`` format does not support
-  ignoring parse errors; malformed payloads fail loudly after bounded restarts so
-  bad records are never silently discarded.
+- Malformed wire-level Avro: Flink's ``avro-confluent`` format fails explicitly
+  after bounded restarts so undecodable bytes are never silently dropped.
 - Silver (``iceberg.silver.transactions``): unpartitioned Iceberg v2 upsert table
   keyed on ``PRIMARY KEY (transaction_id) NOT ENFORCED`` (``write.upsert.enabled=true``).
-  Native Flink keyed deduplication (``ROW_NUMBER() ... ORDER BY proctime ASC`` bounded
-  by ``table.exec.state.ttl``) absorbs duplicates in RocksDB (first complete record
-  wins within TTL), while Iceberg v2 equality deletes enforce global ``transaction_id``
-  uniqueness across TTL expiration, late/out-of-order arrivals, and stateless replay
-  (latest replayed complete record wins without mixing fields).
-- Pseudonymization: deterministic keyed HMAC-SHA256 via Java UDF reading
-  ``PII_HMAC_KEY`` strictly from TaskManager environment variables at runtime.
+  Native keyed deduplication (``ROW_NUMBER() ... ORDER BY proctime ASC`` bounded by
+  ``table.exec.state.ttl``) keeps the first complete record within TTL; Iceberg v2
+  equality deletes enforce global ``transaction_id`` uniqueness after TTL expiry or
+  stateless replay (latest complete replayed record wins).
+- Pseudonymization: keyed HMAC-SHA256 JVM UDF reading ``PII_HMAC_KEY`` strictly from
+  TaskManager container environment variables at runtime.
 """
 
 from __future__ import annotations
@@ -29,7 +28,7 @@ from typing import TYPE_CHECKING
 
 sys.path.insert(0, str(Path(__file__).parent.resolve()))
 
-from config import JobConfig, _discover_pipeline_jars, _normalize_pipeline_jars
+from config import JobConfig, _discover_pipeline_jars, _normalize_pipeline_jars  # noqa: F401
 
 if TYPE_CHECKING:
     from pyflink.common import Configuration
@@ -43,7 +42,10 @@ HMAC_UDF_CLASS = "com.fintech.lakehouse.flink.HmacPseudonymizeFunction"
 
 def main() -> None:
     config = JobConfig.from_env()
-    configure_logging(config.log_level)
+    logging.basicConfig(
+        level=getattr(logging, config.log_level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
     _, table_env = build_environments(config)
     register_udfs(table_env)
     register_kafka_source(table_env, config)
@@ -51,9 +53,7 @@ def main() -> None:
     submit_medallion_inserts(table_env, config)
 
 
-def build_environments(
-    config: JobConfig,
-) -> tuple["StreamExecutionEnvironment", "StreamTableEnvironment"]:
+def build_environments(config: JobConfig) -> tuple["StreamExecutionEnvironment", "StreamTableEnvironment"]:
     try:
         from pyflink.datastream import StreamExecutionEnvironment
         from pyflink.table import EnvironmentSettings, StreamTableEnvironment
@@ -64,23 +64,17 @@ def build_environments(
     env = StreamExecutionEnvironment.get_execution_environment(flink_config)
     env.set_parallelism(config.parallelism)
 
-    settings = (
-        EnvironmentSettings.new_instance()
-        .in_streaming_mode()
-        .with_configuration(flink_config)
-        .build()
-    )
+    settings = EnvironmentSettings.new_instance().in_streaming_mode().with_configuration(flink_config).build()
     table_env = StreamTableEnvironment.create(env, settings)
 
-    for key, value in [
+    for key, value in (
         ("pipeline.name", config.job_name),
         ("table.exec.state.ttl", config.table_state_ttl),
         ("table.local-time-zone", "UTC"),
         ("table.optimizer.reuse-source-enabled", "true"),
         ("table.optimizer.reuse-sub-plan-enabled", "true"),
-    ]:
+    ):
         table_env.get_config().set(key, value)
-
     return env, table_env
 
 
@@ -114,32 +108,23 @@ def build_flink_configuration(config: JobConfig) -> "Configuration":
         "s3.region": config.s3_region,
         "s3.access-key": config.s3_access_key_id,
         "s3.secret-key": config.s3_secret_access_key,
+        "pipeline.jars": config.pipeline_jars,
     }
     for key, value in props.items():
         if value is not None:
             flink_config.set_string(key, value)
-
-    if config.pipeline_jars:
-        flink_config.set_string("pipeline.jars", config.pipeline_jars)
-
     return flink_config
 
 
 def register_udfs(table_env: "StreamTableEnvironment") -> None:
-    """Register the JVM HMAC-SHA256 pseudonymization function."""
-
-    table_env.execute_sql(
-        f"CREATE TEMPORARY SYSTEM FUNCTION hmac_pseudonymize AS {sql_literal(HMAC_UDF_CLASS)}"
-    )
+    table_env.execute_sql(f"CREATE TEMPORARY SYSTEM FUNCTION hmac_pseudonymize AS {sql_literal(HMAC_UDF_CLASS)}")
 
 
-def register_kafka_source(
-    table_env: "StreamTableEnvironment",
-    config: JobConfig,
-) -> None:
+def register_kafka_source(table_env: "StreamTableEnvironment", config: JobConfig) -> None:
     """Register the Kafka Avro source table with exact microsecond UTC timestamps and validation."""
 
-    source_ddl = f"""
+    table_env.execute_sql(
+        f"""
         CREATE TABLE financial_transactions_raw (
             transaction_id STRING NOT NULL,
             account_id STRING NOT NULL,
@@ -182,11 +167,12 @@ def register_kafka_source(
             'value.avro-confluent.url' = {sql_literal(config.schema_registry_url)},
             'value.avro-confluent.subject' = {sql_literal(config.schema_registry_subject)}
         )
-    """
-    table_env.execute_sql(source_ddl)
+        """
+    )
 
     allowed_currencies = ", ".join(sql_literal(c) for c in SUPPORTED_CURRENCIES)
-    evaluated_view_ddl = f"""
+    table_env.execute_sql(
+        f"""
         CREATE TEMPORARY VIEW financial_transactions_evaluated AS
         SELECT
             transaction_id,
@@ -218,15 +204,12 @@ def register_kafka_source(
                 ELSE CAST(NULL AS STRING)
             END AS reject_reason
         FROM financial_transactions_raw
-    """
-    table_env.execute_sql(evaluated_view_ddl)
+        """
+    )
 
 
-def register_iceberg_catalog_and_tables(
-    table_env: "StreamTableEnvironment",
-    config: JobConfig,
-) -> None:
-    """Register the Iceberg REST catalog and ensure the Iceberg v2 Silver upsert table exists."""
+def register_iceberg_catalog_and_tables(table_env: "StreamTableEnvironment", config: JobConfig) -> None:
+    """Register Iceberg REST catalog and ensure unpartitioned Iceberg v2 Silver upsert table exists."""
 
     catalog_name = sql_identifier(config.iceberg_catalog_name)
     table_env.execute_sql(
@@ -244,9 +227,6 @@ def register_iceberg_catalog_and_tables(
         """
     )
 
-    # Unpartitioned Iceberg v2 upsert table keyed by transaction_id so equality deletes
-    # enforce global uniqueness across all event timestamps, late arrivals, and replays.
-    # Year/month/day/hour columns are retained as non-partition columns for Gold compatibility.
     table_env.execute_sql(f"CREATE DATABASE IF NOT EXISTS {catalog_name}.silver")
     table_env.execute_sql(
         f"""
@@ -263,10 +243,6 @@ def register_iceberg_catalog_and_tables(
             kafka_partition INT,
             kafka_offset BIGINT,
             ingest_time TIMESTAMP(6),
-            `year` INT,
-            `month` INT,
-            `day` INT,
-            `hour` INT,
             PRIMARY KEY (transaction_id) NOT ENFORCED
         ) WITH (
             'format-version' = '2',
@@ -282,10 +258,7 @@ def register_iceberg_catalog_and_tables(
     )
 
 
-def submit_medallion_inserts(
-    table_env: "StreamTableEnvironment",
-    config: JobConfig,
-) -> None:
+def submit_medallion_inserts(table_env: "StreamTableEnvironment", config: JobConfig) -> None:
     """Submit Bronze (all decoded), Rejected (business-invalid), and Silver (dedup/upsert) sinks."""
 
     catalog_name = sql_identifier(config.iceberg_catalog_name)
@@ -293,41 +266,19 @@ def submit_medallion_inserts(
     bronze_insert = f"""
         INSERT INTO {catalog_name}.bronze.transactions
         SELECT
-            transaction_id,
-            account_id,
-            amount,
-            currency,
-            event_time_epoch_us,
-            device_id,
-            location,
-            is_flagged_suspicious,
-            event_time,
-            kafka_partition,
-            kafka_offset,
-            kafka_timestamp,
-            CAST(CURRENT_TIMESTAMP AS TIMESTAMP(6)) AS ingest_time,
-            CAST(EXTRACT(YEAR FROM COALESCE(event_time, CURRENT_TIMESTAMP)) AS INT) AS `year`,
-            CAST(EXTRACT(MONTH FROM COALESCE(event_time, CURRENT_TIMESTAMP)) AS INT) AS `month`,
-            CAST(EXTRACT(DAY FROM COALESCE(event_time, CURRENT_TIMESTAMP)) AS INT) AS `day`,
-            CAST(EXTRACT(HOUR FROM COALESCE(event_time, CURRENT_TIMESTAMP)) AS INT) AS `hour`
+            transaction_id, account_id, amount, currency, event_time_epoch_us,
+            device_id, location, is_flagged_suspicious, event_time,
+            kafka_partition, kafka_offset, kafka_timestamp,
+            CAST(CURRENT_TIMESTAMP AS TIMESTAMP(6)) AS ingest_time
         FROM financial_transactions_evaluated
     """
 
     rejected_insert = f"""
         INSERT INTO {catalog_name}.bronze.transactions_rejected
         SELECT
-            transaction_id,
-            account_id,
-            amount,
-            currency,
-            event_time_epoch_us,
-            device_id,
-            location,
-            is_flagged_suspicious,
-            event_time,
-            kafka_partition,
-            kafka_offset,
-            kafka_timestamp,
+            transaction_id, account_id, amount, currency, event_time_epoch_us,
+            device_id, location, is_flagged_suspicious, event_time,
+            kafka_partition, kafka_offset, kafka_timestamp,
             reject_reason,
             CAST(CURRENT_TIMESTAMP AS TIMESTAMP(6)) AS rejected_at
         FROM financial_transactions_evaluated
@@ -339,27 +290,15 @@ def submit_medallion_inserts(
         SELECT
             transaction_id,
             hmac_pseudonymize('ACC-HMAC-', account_id) AS account_id,
-            amount,
-            currency,
-            event_time_epoch_us,
+            amount, currency, event_time_epoch_us,
             hmac_pseudonymize('DEV-HMAC-', device_id) AS device_id,
-            location,
-            is_flagged_suspicious,
-            event_time,
-            kafka_partition,
-            kafka_offset,
-            CAST(CURRENT_TIMESTAMP AS TIMESTAMP(6)) AS ingest_time,
-            CAST(EXTRACT(YEAR FROM event_time) AS INT) AS `year`,
-            CAST(EXTRACT(MONTH FROM event_time) AS INT) AS `month`,
-            CAST(EXTRACT(DAY FROM event_time) AS INT) AS `day`,
-            CAST(EXTRACT(HOUR FROM event_time) AS INT) AS `hour`
+            location, is_flagged_suspicious, event_time,
+            kafka_partition, kafka_offset,
+            CAST(CURRENT_TIMESTAMP AS TIMESTAMP(6)) AS ingest_time
         FROM (
             SELECT
                 *,
-                ROW_NUMBER() OVER (
-                    PARTITION BY transaction_id
-                    ORDER BY proctime ASC
-                ) AS row_num
+                ROW_NUMBER() OVER (PARTITION BY transaction_id ORDER BY proctime ASC) AS row_num
             FROM financial_transactions_evaluated
             WHERE reject_reason IS NULL
         )
@@ -370,21 +309,11 @@ def submit_medallion_inserts(
     statement_set.add_insert_sql(bronze_insert)
     statement_set.add_insert_sql(rejected_insert)
     statement_set.add_insert_sql(silver_insert)
-
-    table_result = statement_set.execute()
+    statement_set.execute()
     LOGGER.info(
         "Submitted Bronze/Rejected/Silver Iceberg inserts (job_name=%s, state_ttl=%s).",
         config.job_name,
         config.table_state_ttl,
-    )
-    if config.wait_for_job:
-        table_result.wait()
-
-
-def configure_logging(level: str) -> None:
-    logging.basicConfig(
-        level=getattr(logging, level.upper(), logging.INFO),
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
 
 

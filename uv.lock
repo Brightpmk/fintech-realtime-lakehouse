@@ -590,19 +590,6 @@ wheels = [
 ]
 
 [[package]]
-name = "faker"
-version = "33.3.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "python-dateutil" },
-    { name = "typing-extensions" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/9c/50/48ab6ba3f07ee7d0eac367695aeb8bc9eb9c3debc0445a67cd07e2d62b44/faker-33.3.1.tar.gz", hash = "sha256:49dde3b06a5602177bc2ad013149b6f60a290b7154539180d37b6f876ae79b20", size = 1854895, upload-time = "2025-01-10T16:49:37.655Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/c2/01/6acc8b4dba4154cd93b444382a9ad3c099557aac577bdc7d66373e0a0c68/Faker-33.3.1-py3-none-any.whl", hash = "sha256:ac4cf2f967ce02c898efa50651c43180bd658a7707cfd676fcc5410ad1482c03", size = 1894842, upload-time = "2025-01-10T16:49:34.261Z" },
-]
-
-[[package]]
 name = "fastavro"
 version = "1.10.0"
 source = { registry = "https://pypi.org/simple" }
@@ -642,7 +629,6 @@ dependencies = [
     { name = "confluent-kafka", extra = ["avro"] },
     { name = "dbt-core" },
     { name = "dbt-trino" },
-    { name = "faker" },
     { name = "fastavro" },
 ]
 
@@ -651,7 +637,6 @@ requires-dist = [
     { name = "confluent-kafka", extras = ["avro"], specifier = "==2.8.2" },
     { name = "dbt-core", specifier = "==1.11.11" },
     { name = "dbt-trino", specifier = "==1.10.2" },
-    { name = "faker", specifier = "==33.3.1" },
     { name = "fastavro", specifier = "==1.10.0" },
 ]
 

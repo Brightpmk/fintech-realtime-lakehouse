@@ -1,12 +1,8 @@
-FROM python:3.12-slim
+FROM python:3.12.10-slim
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.10.2 /uv /uvx /bin/
 
 RUN groupadd -r dbt && useradd -r -g dbt -m dbt
-
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends git && \
-    rm -rf /var/lib/apt/lists/*
 
 # Install pinned dependencies outside /workspace so host bind mounts never
 # shadow the container virtual environment on Windows or Linux.

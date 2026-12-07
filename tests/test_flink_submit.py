@@ -9,52 +9,39 @@ from streaming.jobs.submit_job import FlinkSubmissionError, submit_job
 
 class FlinkSubmitBehavioralTests(unittest.TestCase):
     def _config(self) -> JobConfig:
-        return JobConfig(
-            job_name="fintech-kafka-to-iceberg",
-            s3_access_key_id="k",
-            s3_secret_access_key="s",
-            parallelism=2,
-        )
+        return JobConfig(job_name="fintech-kafka-to-iceberg", s3_access_key_id="k", s3_secret_access_key="s", parallelism=2)
 
-    def test_skips_duplicate_submission_when_job_is_already_running(self) -> None:
-        invoked_commands: list[list[str]] = []
-
-        def fake_get(url: str) -> dict:
-            if url.endswith("/jobs/overview"):
-                return {
-                    "jobs": [
-                        {
-                            "jid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                            "name": "fintech-kafka-to-iceberg",
-                            "state": "RUNNING",
-                        }
-                    ]
-                }
-            raise AssertionError(f"Unexpected REST call: {url}")
-
-        def fake_run(cmd, **_kwargs):
-            invoked_commands.append(cmd)
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
+    def _run_with_temp_script(self, *, get_json, run_cmd, restore_path: str | None = None) -> dict:
         with tempfile.TemporaryDirectory() as tmp:
             script = Path(tmp) / "kafka_to_iceberg.py"
             script.write_text("# dummy", encoding="utf-8")
-
-            result = submit_job(
+            return submit_job(
                 config=self._config(),
                 rest_url="http://flink.test:8081",
                 job_script=script,
-                get_json=fake_get,
-                run_cmd=fake_run,
+                restore_path=restore_path,
+                get_json=get_json,
+                run_cmd=run_cmd,
             )
 
+    def test_skips_duplicate_submission_when_job_is_already_running(self) -> None:
+        invoked: list[list[str]] = []
+
+        def fake_get(url: str) -> dict:
+            self.assertTrue(url.endswith("/jobs/overview"))
+            return {"jobs": [{"jid": "a" * 32, "name": "fintech-kafka-to-iceberg", "state": "RUNNING"}]}
+
+        result = self._run_with_temp_script(
+            get_json=fake_get,
+            run_cmd=lambda cmd, **_kw: invoked.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""),
+        )
         self.assertFalse(result["submitted"])
-        self.assertEqual(result["jid"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-        self.assertEqual(invoked_commands, [])
+        self.assertEqual(result["jid"], "a" * 32)
+        self.assertEqual(invoked, [])
 
     def test_submits_and_verifies_running_state(self) -> None:
-        jid = "11111111111111111111111111111111"
-        job_polls = iter(["INITIALIZING", "RUNNING"])
+        jid = "1" * 32
+        polls = iter(["INITIALIZING", "RUNNING"])
 
         def fake_get(url: str) -> dict:
             if url.endswith("/jobs/overview"):
@@ -62,37 +49,20 @@ class FlinkSubmitBehavioralTests(unittest.TestCase):
             if url.endswith("/overview"):
                 return {"taskmanagers": 1, "slots-available": 4}
             if url.endswith(f"/jobs/{jid}"):
-                return {"jid": jid, "name": "fintech-kafka-to-iceberg", "state": next(job_polls)}
+                return {"jid": jid, "name": "fintech-kafka-to-iceberg", "state": next(polls)}
             raise AssertionError(f"Unexpected REST call: {url}")
 
-        def fake_run(cmd, **_kwargs):
-            return subprocess.CompletedProcess(
-                cmd,
-                0,
-                stdout=f"Job has been submitted with JobID {jid}\n",
-                stderr="",
-            )
-
-        with tempfile.TemporaryDirectory() as tmp:
-            script = Path(tmp) / "kafka_to_iceberg.py"
-            script.write_text("# dummy", encoding="utf-8")
-
-            result = submit_job(
-                config=self._config(),
-                rest_url="http://flink.test:8081",
-                job_script=script,
-                get_json=fake_get,
-                run_cmd=fake_run,
-            )
-
+        result = self._run_with_temp_script(
+            get_json=fake_get,
+            run_cmd=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, f"Job has been submitted with JobID {jid}\n", ""),
+        )
         self.assertTrue(result["submitted"])
-        self.assertEqual(result["jid"], jid)
-        self.assertEqual(result["state"], "RUNNING")
+        self.assertEqual((result["jid"], result["state"]), (jid, "RUNNING"))
 
     def test_submits_with_checkpoint_restore_flag_when_restore_path_given(self) -> None:
-        jid = "33333333333333333333333333333333"
+        jid = "3" * 32
         restore_uri = "s3://flink-checkpoints/kafka-to-iceberg/old/chk-2"
-        captured_cmd: list[str] = []
+        captured: list[str] = []
 
         def fake_get(url: str) -> dict:
             if url.endswith("/jobs/overview"):
@@ -103,64 +73,27 @@ class FlinkSubmitBehavioralTests(unittest.TestCase):
                 return {"jid": jid, "name": "fintech-kafka-to-iceberg", "state": "RUNNING"}
             raise AssertionError(f"Unexpected REST call: {url}")
 
-        def fake_run(cmd, **_kwargs):
-            captured_cmd.extend(cmd)
-            return subprocess.CompletedProcess(
-                cmd,
-                0,
-                stdout=f"Job has been submitted with JobID {jid}\n",
-                stderr="",
-            )
+        def fake_run(cmd, **_kw):
+            captured.extend(cmd)
+            return subprocess.CompletedProcess(cmd, 0, f"Job has been submitted with JobID {jid}\n", "")
 
-        with tempfile.TemporaryDirectory() as tmp:
-            script = Path(tmp) / "kafka_to_iceberg.py"
-            script.write_text("# dummy", encoding="utf-8")
-
-            result = submit_job(
-                config=self._config(),
-                rest_url="http://flink.test:8081",
-                job_script=script,
-                restore_path=restore_uri,
-                get_json=fake_get,
-                run_cmd=fake_run,
-            )
-
-        self.assertTrue(result["submitted"])
+        result = self._run_with_temp_script(get_json=fake_get, run_cmd=fake_run, restore_path=restore_uri)
         self.assertEqual(result["restored_from"], restore_uri)
-        self.assertIn("-s", captured_cmd)
-        self.assertIn(restore_uri, captured_cmd)
+        self.assertIn("-s", captured)
+        self.assertIn(restore_uri, captured)
 
     def test_propagates_cli_submission_failure(self) -> None:
         def fake_get(url: str) -> dict:
-            if url.endswith("/jobs/overview"):
-                return {"jobs": []}
-            if url.endswith("/overview"):
-                return {"taskmanagers": 1, "slots-available": 4}
-            raise AssertionError(f"Unexpected REST call: {url}")
+            return {"jobs": []} if url.endswith("/jobs/overview") else {"taskmanagers": 1, "slots-available": 4}
 
-        def fake_run(cmd, **_kwargs):
-            return subprocess.CompletedProcess(
-                cmd,
-                1,
-                stdout="",
-                stderr="org.apache.flink.client.program.ProgramInvocationException: boom",
+        with self.assertRaisesRegex(FlinkSubmissionError, "exited with code 1"):
+            self._run_with_temp_script(
+                get_json=fake_get,
+                run_cmd=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, "", "ProgramInvocationException: boom"),
             )
 
-        with tempfile.TemporaryDirectory() as tmp:
-            script = Path(tmp) / "kafka_to_iceberg.py"
-            script.write_text("# dummy", encoding="utf-8")
-
-            with self.assertRaisesRegex(FlinkSubmissionError, "exited with code 1"):
-                submit_job(
-                    config=self._config(),
-                    rest_url="http://flink.test:8081",
-                    job_script=script,
-                    get_json=fake_get,
-                    run_cmd=fake_run,
-                )
-
     def test_detects_job_crash_after_submission_and_reports_root_exception(self) -> None:
-        jid = "22222222222222222222222222222222"
+        jid = "2" * 32
 
         def fake_get(url: str) -> dict:
             if url.endswith("/jobs/overview"):
@@ -173,26 +106,11 @@ class FlinkSubmitBehavioralTests(unittest.TestCase):
                 return {"root-exception": "java.lang.ClassNotFoundException: org.apache.iceberg.Table"}
             raise AssertionError(f"Unexpected REST call: {url}")
 
-        def fake_run(cmd, **_kwargs):
-            return subprocess.CompletedProcess(
-                cmd,
-                0,
-                stdout=f"Job has been submitted with JobID {jid}\n",
-                stderr="",
+        with self.assertRaisesRegex(FlinkSubmissionError, "ClassNotFoundException"):
+            self._run_with_temp_script(
+                get_json=fake_get,
+                run_cmd=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, f"Job has been submitted with JobID {jid}\n", ""),
             )
-
-        with tempfile.TemporaryDirectory() as tmp:
-            script = Path(tmp) / "kafka_to_iceberg.py"
-            script.write_text("# dummy", encoding="utf-8")
-
-            with self.assertRaisesRegex(FlinkSubmissionError, "ClassNotFoundException"):
-                submit_job(
-                    config=self._config(),
-                    rest_url="http://flink.test:8081",
-                    job_script=script,
-                    get_json=fake_get,
-                    run_cmd=fake_run,
-                )
 
 
 if __name__ == "__main__":

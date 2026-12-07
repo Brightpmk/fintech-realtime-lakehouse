@@ -1,36 +1,91 @@
-{% set lookback_hours = var('gold_incremental_lookback_hours', 48) %}
-{% set dest_pred = lakehouse_partition_hour_key('DBT_INTERNAL_DEST', '>=', lakehouse_cutoff_partition_hour_key(lookback_hours)) %}
-
 {{
     config(
-        materialized='incremental', unique_key='transaction_id', incremental_strategy='merge',
-        on_schema_change='append_new_columns', predicates=[dest_pred | trim],
-        properties={"format": "'PARQUET'", "format_version": "2", "compression_codec": "'ZSTD'", "partitioning": "ARRAY['year', 'month', 'day', 'hour']"}
+        materialized='table',
+        properties={
+            "format": "'PARQUET'",
+            "format_version": "2",
+            "compression_codec": "'ZSTD'"
+        }
     )
 }}
 
+-- Synthetic deterministic currency-specific fraud rules (local demo policy; not an FX or ML model).
+-- Atomic table rebuild ensures Silver upserts (amount, flag, currency, or event_hour changes)
+-- never leave stale alerts behind and always incorporate historical backfills.
+with evaluated as (
+    select
+        s.transaction_id,
+        s.account_id,
+        s.device_id,
+        s.amount,
+        s.currency,
+        s.location,
+        s.event_time,
+        cast(date_trunc('hour', s.event_time) as timestamp(6)) as event_hour_utc,
+        s.event_time_epoch_us,
+        s.is_flagged_suspicious as is_simulator_flagged,
+        regexp_like(lower(coalesce(s.location, '')), 'lagos|sao paulo|new york|bangkok') as is_high_risk_location,
+        case s.currency
+            when 'USD' then cast(10000.00 as decimal(18, 2))
+            when 'EUR' then cast(9000.00 as decimal(18, 2))
+            when 'SGD' then cast(13500.00 as decimal(18, 2))
+            when 'THB' then cast(350000.00 as decimal(18, 2))
+            when 'JPY' then cast(1500000.00 as decimal(18, 2))
+        end as high_amount_threshold,
+        case s.currency
+            when 'USD' then cast(5000.00 as decimal(18, 2))
+            when 'EUR' then cast(4500.00 as decimal(18, 2))
+            when 'SGD' then cast(6750.00 as decimal(18, 2))
+            when 'THB' then cast(175000.00 as decimal(18, 2))
+            when 'JPY' then cast(750000.00 as decimal(18, 2))
+        end as elevated_amount_threshold
+    from {{ source('silver', 'transactions') }} as s
+    where s.transaction_id is not null
+      and s.event_time is not null
+      and s.event_time_epoch_us is not null
+      and s.amount is not null
+      and s.currency is not null
+),
+classified as (
+    select
+        transaction_id,
+        account_id,
+        device_id,
+        amount,
+        currency,
+        location,
+        event_time,
+        event_hour_utc,
+        event_time_epoch_us,
+        is_simulator_flagged,
+        case
+            when amount > high_amount_threshold and is_high_risk_location then 'HIGH_AMOUNT_HIGH_RISK_LOCATION'
+            when amount > high_amount_threshold then 'HIGH_AMOUNT'
+            when amount > elevated_amount_threshold and is_high_risk_location then 'ELEVATED_AMOUNT_HIGH_RISK_LOCATION'
+            else 'NONE'
+        end as fraud_rule_reason
+    from evaluated
+)
+
 select
-    s.transaction_id as fraud_alert_key,
-    s.transaction_id, s.account_id, s.device_id, s.amount, s.currency, s.location, s.is_flagged_suspicious,
+    transaction_id,
+    account_id,
+    device_id,
+    amount,
+    currency,
+    location,
+    event_time,
+    event_hour_utc,
+    event_time_epoch_us,
+    is_simulator_flagged,
+    fraud_rule_reason <> 'NONE' as fraud_rule_matched,
+    fraud_rule_reason,
     case
-        when s.is_flagged_suspicious then 'SIMULATOR_FLAG'
-        when s.amount > 10000.00 and regexp_like(lower(coalesce(s.location, '')), 'lagos|sao paulo|new york|bangkok') then 'HIGH_AMOUNT_HIGH_RISK_LOCATION'
-        when s.amount > 10000.00 then 'HIGH_AMOUNT'
-        when s.amount > 5000.00 and regexp_like(lower(coalesce(s.location, '')), 'lagos|sao paulo|new york|bangkok') then 'ELEVATED_AMOUNT_HIGH_RISK_LOCATION'
-        else 'RISK_RULE_MATCH'
-    end as alert_reason,
-    s.event_time, s.event_time_epoch_us, s.year, s.month, s.day, s.hour,
-    cast(current_timestamp as timestamp(6)) as model_updated_at
-from {{ source('silver', 'transactions') }} as s
-where s.transaction_id is not null and s.event_time is not null and s.event_time_epoch_us is not null
-  and s.amount is not null and s.year is not null and s.month is not null and s.day is not null and s.hour is not null
-  and (s.is_flagged_suspicious or s.amount > 10000.00 or (s.amount > 5000.00 and regexp_like(lower(coalesce(s.location, '')), 'lagos|sao paulo|new york|bangkok')))
-  {% if var('gold_start_partition_key', none) is not none %}
-  and {{ lakehouse_partition_hour_key('s', '>=', var('gold_start_partition_key')) }}
-  {% endif %}
-  {% if var('gold_end_partition_key', none) is not none %}
-  and {{ lakehouse_partition_hour_key('s', '<=', var('gold_end_partition_key')) }}
-  {% endif %}
-  {% if is_incremental() %}
-  and {{ lakehouse_partition_hour_key('s', '>=', lakehouse_cutoff_partition_hour_key(lookback_hours)) }}
-  {% endif %}
+        when fraud_rule_reason <> 'NONE' and is_simulator_flagged then 'RULE_AND_SIMULATOR'
+        when fraud_rule_reason <> 'NONE' then 'RULE_ONLY'
+        else 'SIMULATOR_ONLY'
+    end as alert_source,
+    cast(at_timezone(current_timestamp, 'UTC') as timestamp(6)) as model_updated_at
+from classified
+where fraud_rule_reason <> 'NONE'
+   or is_simulator_flagged

@@ -9,9 +9,9 @@ import org.apache.flink.table.functions.ScalarFunction;
 /**
  * Deterministic keyed HMAC-SHA256 pseudonymization UDF for Flink SQL.
  *
- * Reads the secret key exclusively from TaskManager container environment variables
- * inside open() into a transient field so the key never appears in SQL text,
- * execution plans, serialized job graphs, or logs.
+ * Reads PII_HMAC_KEY exclusively from TaskManager container environment variables
+ * inside open() into a transient field so the key never enters SQL text, execution
+ * plans, serialized job graphs, or logs.
  */
 public class HmacPseudonymizeFunction extends ScalarFunction {
     private static final long serialVersionUID = 1L;
@@ -23,9 +23,6 @@ public class HmacPseudonymizeFunction extends ScalarFunction {
     @Override
     public void open(FunctionContext context) {
         String key = System.getenv("PII_HMAC_KEY");
-        if (key == null || key.isEmpty()) {
-            key = System.getenv("PII_HASH_SALT");
-        }
         if (key == null || key.length() < 32) {
             throw new IllegalStateException(
                 "PII_HMAC_KEY environment variable is required and must be at least 32 characters"
