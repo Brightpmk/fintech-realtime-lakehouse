@@ -15,6 +15,7 @@ LOGGER = logging.getLogger("fintech.kafka-to-iceberg-config")
 class JobConfig:
     """Runtime configuration loaded from environment variables."""
 
+    job_name: str = "fintech-kafka-to-iceberg"
     kafka_bootstrap_servers: str = "localhost:9092"
     schema_registry_url: str = "http://localhost:8081"
     source_topic: str = "financial.transactions"
@@ -31,14 +32,14 @@ class JobConfig:
     pii_hash_salt: str | None = None
     dedup_window_minutes: int = 1
     watermark_lateness_seconds: int = 5
-    checkpoint_interval_ms: int = 300_000
+    checkpoint_interval_ms: int = 60_000
     checkpoint_min_pause_ms: int = 10_000
     checkpoint_timeout_ms: int = 120_000
-    checkpoint_dir: str = "s3://warehouse/flink-checkpoints/kafka-to-iceberg"
+    checkpoint_dir: str = "s3://flink-checkpoints/kafka-to-iceberg"
     rocksdb_local_dir: str = "/tmp/flink/rocksdb/kafka-to-iceberg"
     parallelism: int = 2
     pipeline_jars: str | None = None
-    table_state_ttl: str = "12 min"
+    table_state_ttl: str = "7 min"
     source_idle_timeout: str = "30 s"
     wait_for_job: bool = False
     log_level: str = "INFO"
@@ -87,20 +88,25 @@ class JobConfig:
             )
 
         return cls(
+            job_name=os.getenv("FLINK_JOB_NAME", cls.job_name).strip() or cls.job_name,
             kafka_bootstrap_servers=os.getenv(
-                "KAFKA_BOOTSTRAP_SERVERS", cls.kafka_bootstrap_servers
+                "KAFKA_BOOTSTRAP_SERVERS",
+                cls.kafka_bootstrap_servers,
             ),
             schema_registry_url=os.getenv(
-                "SCHEMA_REGISTRY_URL", cls.schema_registry_url
+                "SCHEMA_REGISTRY_URL",
+                cls.schema_registry_url,
             ),
             source_topic=source_topic,
             schema_registry_subject=os.getenv(
-                "SCHEMA_REGISTRY_SUBJECT", f"{source_topic}-value"
+                "SCHEMA_REGISTRY_SUBJECT",
+                f"{source_topic}-value",
             ),
             consumer_group_id=os.getenv("FLINK_CONSUMER_GROUP_ID", cls.consumer_group_id),
             startup_mode=os.getenv("FLINK_STARTUP_MODE", cls.startup_mode),
             iceberg_catalog_name=os.getenv(
-                "ICEBERG_CATALOG_NAME", cls.iceberg_catalog_name
+                "ICEBERG_CATALOG_NAME",
+                cls.iceberg_catalog_name,
             ),
             iceberg_rest_uri=os.getenv("ICEBERG_REST_URI", cls.iceberg_rest_uri),
             iceberg_warehouse=os.getenv("ICEBERG_WAREHOUSE", cls.iceberg_warehouse),
@@ -115,13 +121,16 @@ class JobConfig:
             dedup_window_minutes=dedup_window_minutes,
             watermark_lateness_seconds=watermark_lateness_seconds,
             checkpoint_interval_ms=max(
-                1_000, _int_env("FLINK_CHECKPOINT_INTERVAL_MS", cls.checkpoint_interval_ms)
+                1_000,
+                _int_env("FLINK_CHECKPOINT_INTERVAL_MS", cls.checkpoint_interval_ms),
             ),
             checkpoint_min_pause_ms=max(
-                0, _int_env("FLINK_CHECKPOINT_MIN_PAUSE_MS", cls.checkpoint_min_pause_ms)
+                0,
+                _int_env("FLINK_CHECKPOINT_MIN_PAUSE_MS", cls.checkpoint_min_pause_ms),
             ),
             checkpoint_timeout_ms=max(
-                10_000, _int_env("FLINK_CHECKPOINT_TIMEOUT_MS", cls.checkpoint_timeout_ms)
+                10_000,
+                _int_env("FLINK_CHECKPOINT_TIMEOUT_MS", cls.checkpoint_timeout_ms),
             ),
             checkpoint_dir=os.getenv("FLINK_CHECKPOINT_DIR", cls.checkpoint_dir),
             rocksdb_local_dir=os.getenv("FLINK_ROCKSDB_LOCAL_DIR", cls.rocksdb_local_dir),
@@ -137,10 +146,12 @@ class JobConfig:
                 )
             ),
             table_state_ttl=os.getenv(
-                "FLINK_TABLE_STATE_TTL", f"{default_state_ttl_minutes} min"
+                "FLINK_TABLE_STATE_TTL",
+                f"{default_state_ttl_minutes} min",
             ),
             source_idle_timeout=os.getenv(
-                "FLINK_SOURCE_IDLE_TIMEOUT", cls.source_idle_timeout
+                "FLINK_SOURCE_IDLE_TIMEOUT",
+                cls.source_idle_timeout,
             ),
             wait_for_job=_bool_env("FLINK_WAIT_FOR_JOB", cls.wait_for_job),
             log_level=os.getenv("LOG_LEVEL", cls.log_level),

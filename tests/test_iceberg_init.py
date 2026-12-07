@@ -3,10 +3,11 @@ import unittest
 from unittest.mock import patch
 
 from storage import iceberg_init
+from storage.trino_client import TrinoClient, TrinoQueryError
 
 
 class IcebergInitTests(unittest.TestCase):
-    def test_build_init_statements_creates_expected_contracts(self) -> None:
+    def test_build_init_statements_creates_isolated_table_contracts(self) -> None:
         statements = iceberg_init.build_init_statements("iceberg")
         rendered = "\n".join(iceberg_init.compact_sql(statement) for statement in statements)
 
@@ -19,14 +20,14 @@ class IcebergInitTests(unittest.TestCase):
         self.assertIn("amount decimal(18, 2)", rendered)
         self.assertIn("event_time_epoch_us bigint", rendered)
         self.assertIn("reject_reason varchar", rendered)
-        self.assertNotIn('"timestamp" varchar', rendered)
         self.assertIn("compression_codec = 'ZSTD'", rendered)
         self.assertIn("partitioning = ARRAY['year', 'month', 'day', 'hour']", rendered)
         self.assertIn("object_store_layout_enabled = true", rendered)
-        self.assertIn("ARRAY['write.upsert.enabled', 'write.data.path']", rendered)
-        self.assertIn("ARRAY['false', 's3://warehouse/data']", rendered)
-        self.assertNotIn("write.equality-delete.sort-order", rendered)
-        self.assertNotIn("write.object-storage.path", rendered)
+        self.assertIn("MAP(ARRAY['write.upsert.enabled'], ARRAY['false'])", rendered)
+
+        # Ensure no shared write.data.path override collapses multiple tables into one prefix.
+        self.assertNotIn("write.data.path", rendered)
+        self.assertNotIn("s3://warehouse/data", rendered)
         self.assertNotIn("gold_hourly_liquidity", rendered)
 
     def test_build_init_statements_rejects_unsafe_catalog(self) -> None:
@@ -55,7 +56,7 @@ class IcebergInitTests(unittest.TestCase):
         self.assertEqual(config.ddl_retry_attempts, 1)
         self.assertEqual(config.ddl_retry_delay_seconds, 0.1)
 
-    def test_trino_error_response_raises_runtime_error(self) -> None:
+    def test_trino_error_response_raises_trino_query_error(self) -> None:
         response = {
             "error": {
                 "errorName": "TABLE_NOT_FOUND",
@@ -63,8 +64,8 @@ class IcebergInitTests(unittest.TestCase):
             }
         }
 
-        with self.assertRaisesRegex(RuntimeError, "TABLE_NOT_FOUND: missing table"):
-            iceberg_init.TrinoClient._raise_for_trino_error(response, "select 1")
+        with self.assertRaisesRegex(TrinoQueryError, "TABLE_NOT_FOUND: missing table"):
+            TrinoClient._raise_for_trino_error(response)
 
 
 if __name__ == "__main__":

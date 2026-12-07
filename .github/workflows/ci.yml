@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   static-checks:
-    name: Python and dbt static checks
+    name: Python, Compose, and dbt static checks
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -28,26 +28,39 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: |
-          uv sync --frozen
+        run: uv sync --frozen
 
       - name: Compile Python files
         run: |
           uv run python -m py_compile \
+            docker/flink/install_jars.py \
             simulator/main_generator.py \
+            storage/trino_client.py \
             storage/iceberg_init.py \
             storage/iceberg_maintenance.py \
-            streaming/jobs/kafka_to_iceberg.py
+            storage/wait_for_silver.py \
+            streaming/jobs/config.py \
+            streaming/jobs/kafka_to_iceberg.py \
+            streaming/jobs/submit_job.py \
+            scripts/smoke_test.py
 
-      - name: Run unit tests
-        run: uv run python -m unittest discover -s tests -p "test_*.py"
+      - name: Validate Docker Compose configuration
+        env:
+          AWS_ACCESS_KEY_ID: ci-check-key
+          AWS_SECRET_ACCESS_KEY: ci-check-secret
+          PII_HASH_SALT: 0123456789abcdef0123456789abcdef
+          ICEBERG_CATALOG_DB_PASSWORD: ci-check-db-password
+        run: docker compose -f docker/docker-compose.yml --profile dbt --profile maintenance config --quiet
+
+      - name: Run behavioral unit tests
+        run: uv run python -m unittest discover -s tests -p "test_*.py" -v
 
       - name: Parse dbt project
         working-directory: dbt_lakehouse
         run: uv run dbt parse --profiles-dir .
 
   lakehouse-smoke:
-    name: Manual lakehouse smoke test
+    name: Manual end-to-end lakehouse smoke test
     runs-on: ubuntu-latest
     timeout-minutes: 40
     if: github.event_name == 'workflow_dispatch'
@@ -56,16 +69,14 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Generate ephemeral test secrets
-        run: |
-          echo "AWS_ACCESS_KEY_ID=ci-test-key" >> $GITHUB_ENV
-          echo "AWS_SECRET_ACCESS_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" >> $GITHUB_ENV
-          echo "PII_HASH_SALT=$(python3 -c 'import secrets; print(secrets.token_hex(32))')" >> $GITHUB_ENV
-          echo "ICEBERG_CATALOG_DB_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')" >> $GITHUB_ENV
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
 
-      - name: Run dbt against local Trino/Iceberg stack
-        run: docker compose -f docker/docker-compose.yml --profile dbt run --rm dbt-runner
+      - name: Install dependencies
+        run: uv sync --frozen
 
-      - name: Stop local stack
-        if: always()
-        run: docker compose -f docker/docker-compose.yml --profile dbt down -v
+      - name: Run isolated clean-checkout end-to-end smoke test
+        run: uv run python scripts/smoke_test.py --clean-checkout

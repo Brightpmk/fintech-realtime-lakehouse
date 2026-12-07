@@ -1,13 +1,33 @@
 """Initialize Iceberg namespaces and streaming table contracts through Trino."""
+
 from __future__ import annotations
-import json, logging, os, time, urllib.error, urllib.request
+
+import logging
+import os
 from dataclasses import dataclass
-from typing import Any
+
+try:
+    from storage.trino_client import (
+        TrinoClient,
+        TrinoConfig,
+        compact_sql,
+        sql_identifier,
+    )
+except ImportError:
+    from trino_client import (  # type: ignore[no-redef]
+        TrinoClient,
+        TrinoConfig,
+        compact_sql,
+        sql_identifier,
+    )
 
 LOGGER = logging.getLogger("iceberg-init")
 
+
 @dataclass(frozen=True)
 class InitConfig:
+    """Configuration for initializing Iceberg namespaces and streaming tables."""
+
     trino_statement_url: str = "http://localhost:8080/v1/statement"
     trino_user: str = "admin"
     trino_catalog: str = "iceberg"
@@ -19,79 +39,180 @@ class InitConfig:
 
     @classmethod
     def from_env(cls) -> "InitConfig":
+        trino_cfg = TrinoConfig.from_env(
+            source="fintech-iceberg-init",
+            ready_attempts_env="ICEBERG_INIT_RETRY_ATTEMPTS",
+            ready_delay_env="ICEBERG_INIT_RETRY_DELAY_SECONDS",
+            stmt_attempts_env="ICEBERG_INIT_DDL_RETRY_ATTEMPTS",
+            stmt_delay_env="ICEBERG_INIT_DDL_RETRY_DELAY_SECONDS",
+        )
         return cls(
-            trino_statement_url=os.getenv("TRINO_STATEMENT_URL", cls.trino_statement_url), trino_user=os.getenv("TRINO_USER", cls.trino_user), trino_catalog=os.getenv("TRINO_CATALOG", cls.trino_catalog),
-            retry_attempts=max(1, _env_val("ICEBERG_INIT_RETRY_ATTEMPTS", cls.retry_attempts, int)), retry_delay_seconds=max(0.1, _env_val("ICEBERG_INIT_RETRY_DELAY_SECONDS", cls.retry_delay_seconds, float)),
-            ddl_retry_attempts=max(1, _env_val("ICEBERG_INIT_DDL_RETRY_ATTEMPTS", cls.ddl_retry_attempts, int)), ddl_retry_delay_seconds=max(0.1, _env_val("ICEBERG_INIT_DDL_RETRY_DELAY_SECONDS", cls.ddl_retry_delay_seconds, float)), log_level=os.getenv("LOG_LEVEL", cls.log_level)
+            trino_statement_url=trino_cfg.statement_url,
+            trino_user=trino_cfg.user,
+            trino_catalog=trino_cfg.catalog,
+            retry_attempts=trino_cfg.ready_retry_attempts,
+            retry_delay_seconds=trino_cfg.ready_retry_delay_seconds,
+            ddl_retry_attempts=trino_cfg.statement_retry_attempts,
+            ddl_retry_delay_seconds=trino_cfg.statement_retry_delay_seconds,
+            log_level=os.getenv("LOG_LEVEL", cls.log_level),
         )
 
-class TrinoClient:
-    def __init__(self, config: InitConfig) -> None: self.config = config
-    def execute(self, sql: str) -> dict[str, Any]:
-        res = self._raise_for_trino_error(self._request(self.config.trino_statement_url, sql.encode("utf-8")), sql)
-        while res.get("nextUri"):
-            time.sleep(0.1)
-            res = self._raise_for_trino_error(self._request(res["nextUri"]), sql)
-        return res
-    def execute_with_retry(self, sql: str) -> dict[str, Any]:
-        last_error = None
-        for attempt in range(1, self.config.ddl_retry_attempts + 1):
-            try: return self.execute(sql)
-            except Exception as exc:
-                last_error = exc; LOGGER.warning("DDL failed %s/%s: %s", attempt, self.config.ddl_retry_attempts, exc)
-                if attempt < self.config.ddl_retry_attempts: time.sleep(self.config.ddl_retry_delay_seconds)
-        raise RuntimeError("DDL failed") from last_error
-    def wait_until_ready(self) -> None:
-        for attempt in range(1, self.config.retry_attempts + 1):
-            try: self.execute(f"SHOW SCHEMAS FROM {self.config.trino_catalog}"); LOGGER.info("Trino/Iceberg ready"); return
-            except Exception as exc: LOGGER.warning("Waiting %s/%s: %s", attempt, self.config.retry_attempts, exc); time.sleep(self.config.retry_delay_seconds)
-        raise RuntimeError("Trino not ready")
-    def _request(self, url: str, data: bytes | None = None) -> dict[str, Any]:
-        req = urllib.request.Request(url, data=data, headers={"Content-Type": "text/plain", "X-Trino-User": self.config.trino_user, "X-Trino-Catalog": self.config.trino_catalog, "X-Trino-Source": "fintech-iceberg-init"}, method="POST" if data is not None else "GET")
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp: return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc: raise RuntimeError(f"Trino HTTP {exc.code}: {exc.read().decode('utf-8', errors='replace')}") from exc
-        except urllib.error.URLError as exc: raise RuntimeError(f"Trino error {url}: {exc}") from exc
-    @staticmethod
-    def _raise_for_trino_error(response: dict[str, Any], sql: str) -> dict[str, Any]:
-        if "error" in response:
-            err = response["error"]
-            raise RuntimeError(f"{err.get('errorName', 'UNKNOWN')}: {err.get('message', 'unknown Trino error')}")
-        return response
+    def to_trino_config(self) -> TrinoConfig:
+        return TrinoConfig(
+            statement_url=self.trino_statement_url,
+            user=self.trino_user,
+            catalog=self.trino_catalog,
+            source="fintech-iceberg-init",
+            ready_retry_attempts=self.retry_attempts,
+            ready_retry_delay_seconds=self.retry_delay_seconds,
+            statement_retry_attempts=self.ddl_retry_attempts,
+            statement_retry_delay_seconds=self.ddl_retry_delay_seconds,
+        )
+
+
+def build_init_statements(catalog: str) -> list[str]:
+    """Build idempotent DDL statements for Bronze, Rejected, and Silver tables.
+
+    Each table intentionally uses the Iceberg REST catalog's default isolated
+    table location under ``s3://warehouse/<schema>/<table>/`` rather than a
+    shared ``write.data.path`` override. Keeping per-table roots separate
+    prevents maintenance procedures on one table from scanning sibling tables.
+    """
+
+    cat = sql_identifier(catalog)
+
+    common_columns = [
+        "transaction_id varchar NOT NULL",
+        "account_id varchar NOT NULL",
+        "amount decimal(18, 2)",
+        "currency varchar",
+        "event_time_epoch_us bigint",
+        "device_id varchar",
+        "location varchar",
+        "is_flagged_suspicious boolean",
+        "event_time timestamp(6)",
+    ]
+
+    rejected_columns = [
+        "transaction_id varchar",
+        "account_id varchar",
+        *common_columns[2:],
+        "reject_reason varchar",
+        "rejected_at timestamp(6)",
+    ]
+
+    bronze_columns = [
+        *common_columns,
+        "ingest_time timestamp(6)",
+        "year integer",
+        "month integer",
+        "day integer",
+        "hour integer",
+    ]
+
+    silver_columns = [
+        *common_columns,
+        "dedup_window_start timestamp(6)",
+        "dedup_window_end timestamp(6)",
+        "ingest_time timestamp(6)",
+        "year integer",
+        "month integer",
+        "day integer",
+        "hour integer",
+    ]
+
+    statements = [
+        f"CREATE SCHEMA IF NOT EXISTS {cat}.bronze",
+        f"CREATE SCHEMA IF NOT EXISTS {cat}.silver",
+        f"CREATE SCHEMA IF NOT EXISTS {cat}.gold",
+        _create_table_ddl(
+            catalog=cat,
+            table_name="bronze.transactions",
+            columns=bronze_columns,
+            partitioning="ARRAY['year', 'month', 'day', 'hour']",
+            sorted_by="ARRAY['event_time', 'transaction_id']",
+        ),
+        _create_table_ddl(
+            catalog=cat,
+            table_name="silver.transactions",
+            columns=silver_columns,
+            partitioning="ARRAY['year', 'month', 'day', 'hour']",
+            sorted_by="ARRAY['event_time', 'transaction_id']",
+            extra_properties="MAP(ARRAY['write.upsert.enabled'], ARRAY['false'])",
+        ),
+        _create_table_ddl(
+            catalog=cat,
+            table_name="bronze.transactions_rejected",
+            columns=rejected_columns,
+            partitioning=None,
+            sorted_by="ARRAY['rejected_at', 'reject_reason']",
+        ),
+    ]
+    return statements
+
+
+def _create_table_ddl(
+    *,
+    catalog: str,
+    table_name: str,
+    columns: list[str],
+    partitioning: str | None,
+    sorted_by: str,
+    extra_properties: str | None = None,
+) -> str:
+    props = [
+        "format = 'PARQUET'",
+        "format_version = 2",
+        "compression_codec = 'ZSTD'",
+    ]
+    if partitioning is not None:
+        props.append(f"partitioning = {partitioning}")
+    props.extend(
+        [
+            f"sorted_by = {sorted_by}",
+            "max_commit_retry = 10",
+            "delete_after_commit_enabled = true",
+            "max_previous_versions = 20",
+            "object_store_layout_enabled = true",
+        ]
+    )
+    if extra_properties is not None:
+        props.append(f"extra_properties = {extra_properties}")
+
+    column_block = ",\n    ".join(columns)
+    props_block = ",\n    ".join(props)
+    return (
+        f"CREATE TABLE IF NOT EXISTS {catalog}.{table_name} (\n"
+        f"    {column_block}\n"
+        f") WITH (\n"
+        f"    {props_block}\n"
+        f")"
+    )
+
+
+def configure_logging(level: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+
 
 def main() -> None:
     config = InitConfig.from_env()
     configure_logging(config.log_level)
-    LOGGER.info("Initializing Iceberg catalog=%s via Trino=%s user=%s", config.trino_catalog, config.trino_statement_url, config.trino_user)
-    client = TrinoClient(config)
+    LOGGER.info(
+        "Initializing Iceberg catalog=%s via Trino=%s user=%s",
+        config.trino_catalog,
+        config.trino_statement_url,
+        config.trino_user,
+    )
+    client = TrinoClient(config.to_trino_config())
     client.wait_until_ready()
-    for stmt in build_init_statements(config.trino_catalog):
-        client.execute_with_retry(stmt)
-        LOGGER.info("Applied: %s", " ".join(stmt.split()))
+    for statement in build_init_statements(config.trino_catalog):
+        client.execute_with_retry(statement)
+        LOGGER.info("Applied: %s", compact_sql(statement))
+    LOGGER.info("Iceberg schemas and streaming tables are ready.")
 
-def build_init_statements(catalog: str) -> list[str]:
-    cat = sql_identifier(catalog)
-    t_c = ["transaction_id varchar NOT NULL", "account_id varchar NOT NULL", "amount decimal(18, 2)", "currency varchar", "event_time_epoch_us bigint", "device_id varchar", "location varchar", "is_flagged_suspicious boolean", "event_time timestamp(6)"]
-    tables = {
-        "bronze.transactions": (t_c + ["ingest_time timestamp(6)", "year integer", "month integer", "day integer", "hour integer"], "ARRAY['year', 'month', 'day', 'hour']", "ARRAY['event_time', 'transaction_id']", "MAP(ARRAY['write.data.path'], ARRAY['s3://warehouse/data'])"),
-        "silver.transactions": (t_c + ["dedup_window_start timestamp(6)", "dedup_window_end timestamp(6)", "ingest_time timestamp(6)", "year integer", "month integer", "day integer", "hour integer"], "ARRAY['year', 'month', 'day', 'hour']", "ARRAY['event_time', 'transaction_id']", "MAP(ARRAY['write.upsert.enabled', 'write.data.path'], ARRAY['false', 's3://warehouse/data'])"),
-        "bronze.transactions_rejected": (["transaction_id varchar", "account_id varchar"] + t_c[2:] + ["reject_reason varchar", "rejected_at timestamp(6)"], None, "ARRAY['rejected_at', 'reject_reason']", "MAP(ARRAY['write.data.path'], ARRAY['s3://warehouse/data'])")
-    }
-    ddls = []
-    for name, (cols, part, sort, extra) in tables.items():
-        props = ["format = 'PARQUET'", "format_version = 2", "compression_codec = 'ZSTD'", f"sorted_by = {sort}", "max_commit_retry = 10", "delete_after_commit_enabled = true", "max_previous_versions = 20", "object_store_layout_enabled = true", f"extra_properties = {extra}"]
-        if part: props.insert(3, f"partitioning = {part}")
-        ddls.append(f"CREATE TABLE IF NOT EXISTS {cat}.{name} ({','.join(cols)}) WITH ({','.join(props)})")
-    return [f"CREATE SCHEMA IF NOT EXISTS {cat}.{s}" for s in ["bronze", "silver", "gold"]] + ddls
-
-def configure_logging(lvl: str) -> None: logging.basicConfig(level=getattr(logging, lvl.upper(), logging.INFO), format="%(asctime)s %(levelname)s %(name)s %(message)s")
-def compact_sql(sql: str) -> str: return " ".join(sql.split())
-def sql_identifier(val: str) -> str:
-    if not val or not val.replace("_", "").isalnum() or val[0].isdigit(): raise ValueError(f"Unsafe identifier: {val!r}")
-    return val
-def _env_val(name: str, default: Any, cast: type) -> Any:
-    try: return cast(os.getenv(name, str(default)))
-    except (ValueError, TypeError): return default
 
 if __name__ == "__main__":
     main()

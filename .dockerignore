@@ -1,0 +1,16 @@
+.git/
+.github/
+.venv/
+.env
+__pycache__/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+tmp/
+*.jar
+docs/
+logs/
+dbt_lakehouse/.user.yml
+dbt_lakehouse/logs/
+dbt_lakehouse/target/
+dbt_lakehouse/dbt_packages/
