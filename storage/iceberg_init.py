@@ -1,4 +1,10 @@
-"""Initialize Iceberg namespaces and streaming table contracts through Trino."""
+"""Initialize Iceberg namespaces and Bronze table contracts through Trino.
+
+Note: ``iceberg.silver.transactions`` is created by PyFlink SQL with native
+Iceberg v2 ``PRIMARY KEY (transaction_id) NOT ENFORCED`` and
+``write.upsert.enabled = true`` because Trino DDL cannot declare Iceberg
+``identifier-field-ids``.
+"""
 
 from __future__ import annotations
 
@@ -26,7 +32,7 @@ LOGGER = logging.getLogger("iceberg-init")
 
 @dataclass(frozen=True)
 class InitConfig:
-    """Configuration for initializing Iceberg namespaces and streaming tables."""
+    """Configuration for initializing Iceberg namespaces and Bronze tables."""
 
     trino_statement_url: str = "http://localhost:8080/v1/statement"
     trino_user: str = "admin"
@@ -71,19 +77,18 @@ class InitConfig:
 
 
 def build_init_statements(catalog: str) -> list[str]:
-    """Build idempotent DDL statements for Bronze, Rejected, and Silver tables.
+    """Build idempotent DDL statements for namespaces and Bronze tables.
 
-    Each table intentionally uses the Iceberg REST catalog's default isolated
-    table location under ``s3://warehouse/<schema>/<table>/`` rather than a
-    shared ``write.data.path`` override. Keeping per-table roots separate
-    prevents maintenance procedures on one table from scanning sibling tables.
+    Each table uses the Iceberg REST catalog's default isolated table root
+    under ``s3://warehouse/<schema>/<table>-<uuid>/`` (no shared
+    ``write.data.path`` override).
     """
 
     cat = sql_identifier(catalog)
 
-    common_columns = [
-        "transaction_id varchar NOT NULL",
-        "account_id varchar NOT NULL",
+    decoded_columns = [
+        "transaction_id varchar",
+        "account_id varchar",
         "amount decimal(18, 2)",
         "currency varchar",
         "event_time_epoch_us bigint",
@@ -91,37 +96,27 @@ def build_init_statements(catalog: str) -> list[str]:
         "location varchar",
         "is_flagged_suspicious boolean",
         "event_time timestamp(6)",
+        "kafka_partition integer",
+        "kafka_offset bigint",
+        "kafka_timestamp timestamp(6)",
+    ]
+
+    bronze_columns = [
+        *decoded_columns,
+        "ingest_time timestamp(6)",
+        "year integer",
+        "month integer",
+        "day integer",
+        "hour integer",
     ]
 
     rejected_columns = [
-        "transaction_id varchar",
-        "account_id varchar",
-        *common_columns[2:],
+        *decoded_columns,
         "reject_reason varchar",
         "rejected_at timestamp(6)",
     ]
 
-    bronze_columns = [
-        *common_columns,
-        "ingest_time timestamp(6)",
-        "year integer",
-        "month integer",
-        "day integer",
-        "hour integer",
-    ]
-
-    silver_columns = [
-        *common_columns,
-        "dedup_window_start timestamp(6)",
-        "dedup_window_end timestamp(6)",
-        "ingest_time timestamp(6)",
-        "year integer",
-        "month integer",
-        "day integer",
-        "hour integer",
-    ]
-
-    statements = [
+    return [
         f"CREATE SCHEMA IF NOT EXISTS {cat}.bronze",
         f"CREATE SCHEMA IF NOT EXISTS {cat}.silver",
         f"CREATE SCHEMA IF NOT EXISTS {cat}.gold",
@@ -130,15 +125,7 @@ def build_init_statements(catalog: str) -> list[str]:
             table_name="bronze.transactions",
             columns=bronze_columns,
             partitioning="ARRAY['year', 'month', 'day', 'hour']",
-            sorted_by="ARRAY['event_time', 'transaction_id']",
-        ),
-        _create_table_ddl(
-            catalog=cat,
-            table_name="silver.transactions",
-            columns=silver_columns,
-            partitioning="ARRAY['year', 'month', 'day', 'hour']",
-            sorted_by="ARRAY['event_time', 'transaction_id']",
-            extra_properties="MAP(ARRAY['write.upsert.enabled'], ARRAY['false'])",
+            sorted_by="ARRAY['event_time', 'kafka_partition', 'kafka_offset']",
         ),
         _create_table_ddl(
             catalog=cat,
@@ -148,7 +135,6 @@ def build_init_statements(catalog: str) -> list[str]:
             sorted_by="ARRAY['rejected_at', 'reject_reason']",
         ),
     ]
-    return statements
 
 
 def _create_table_ddl(
@@ -158,7 +144,6 @@ def _create_table_ddl(
     columns: list[str],
     partitioning: str | None,
     sorted_by: str,
-    extra_properties: str | None = None,
 ) -> str:
     props = [
         "format = 'PARQUET'",
@@ -176,8 +161,6 @@ def _create_table_ddl(
             "object_store_layout_enabled = true",
         ]
     )
-    if extra_properties is not None:
-        props.append(f"extra_properties = {extra_properties}")
 
     column_block = ",\n    ".join(columns)
     props_block = ",\n    ".join(props)
@@ -211,7 +194,10 @@ def main() -> None:
     for statement in build_init_statements(config.trino_catalog):
         client.execute_with_retry(statement)
         LOGGER.info("Applied: %s", compact_sql(statement))
-    LOGGER.info("Iceberg schemas and streaming tables are ready.")
+    LOGGER.info(
+        "Iceberg namespaces and Bronze tables are ready "
+        "(Silver table with Iceberg v2 primary key is initialized by PyFlink)."
+    )
 
 
 if __name__ == "__main__":

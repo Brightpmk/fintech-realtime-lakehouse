@@ -5,24 +5,27 @@
 ![Apache Iceberg](https://img.shields.io/badge/iceberg-v2-blue)
 ![Trino](https://img.shields.io/badge/trino-481-vibrant)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Status](https://img.shields.io/badge/status-phase%201%20baseline-blue)
+![Status](https://img.shields.io/badge/status-phase%202%20streaming%20correctness-blue)
 
-A local, reproducible sandbox for a real-time Medallion Lakehouse (Bronze → Silver → Gold). This project simulates Avro-encoded financial transactions into Kafka, processes them with PyFlink into Apache Iceberg v2 tables on MinIO, and computes Gold analytical marts with dbt on Trino.
+A local, reproducible real-time Medallion Lakehouse (Bronze → Silver → Gold) built with Kafka (KRaft), Confluent Schema Registry, PyFlink, Apache Iceberg v2 on MinIO, Trino, and dbt.
 
 > [!NOTE]
 > **Project Scope & Disclosure**  
-> This repository is an active educational engineering project designed to run locally on Docker Desktop or Linux CI. It prioritizes reproducibility and verified baseline behavior over simulated multi-node high availability. See **Remaining Limitations** below for streaming and analytics semantics scheduled for Phases 2 and 3.
+> This repository is a local educational engineering project validated end-to-end on Docker Desktop and Linux CI. The single-broker Kafka setup does **not** provide broker failover or high availability. See **Remaining Limitations** for Gold analytics and maintenance topics deferred to Phase 3.
 
 ---
 
-## Architecture & Core Capabilities
+## Streaming & Lakehouse Semantics
 
-- **Single-Broker Kafka (KRaft) + Confluent Schema Registry:** Single-broker local KRaft deployment with explicit idempotent topic initialization (`financial.transactions`, 3 partitions, replication factor 1) and `BACKWARD_TRANSITIVE` Avro compatibility enforcement. **This local deployment does not provide broker failover or high availability.**
-- **Reliable Avro Producer:** Multi-threaded Python simulator (`simulator/main_generator.py`) with Kafka producer idempotence (`enable.idempotence=True`, `acks=all`), bounded `BufferError` backpressure retries, delivery/failure accounting, graceful shutdown draining, and a deterministic finite publishing mode for integration testing.
-- **Self-Contained PyFlink Image & Idempotent Submission:** Custom Flink `1.20.4` image downloads and SHA-256-verifies Hadoop, Kafka, Confluent Avro, Iceberg Flink runtime, and Iceberg AWS bundle JARs at build time and packages `streaming/jobs/` directly into `/opt/flink/jobs/` (no manual JAR downloads or `docker cp`). `submit_job.py` prevents duplicate submissions and verifies the job reaches `RUNNING`.
-- **Isolated Apache Iceberg v2 Storage on MinIO + PostgreSQL Catalog:** Each Iceberg table uses its catalog-assigned isolated storage path under `s3://warehouse/<schema>/<table>/`, while Flink RocksDB checkpoints write to a separate `s3://flink-checkpoints/` bucket. Unsafe orphan-file deletion is disabled by default pending Phase 3 validation.
-- **Containerized dbt-Trino Gold Layer:** The `dbt-runner` container installs its `uv` virtual environment at `/opt/venv` (outside the `/workspace` bind mount) so it works identically on Windows Docker Desktop and Linux CI without relying on a host `.venv`.
-- **Shared Trino Statement Client & Verified Readiness:** `storage/trino_client.py` handles Trino `/v1/statement` `nextUri` pagination, intermediate result accumulation, SQL error detection, and bounded timeouts across `iceberg_init.py`, `wait_for_silver.py`, and `iceberg_maintenance.py`.
+- **Transaction Contract & Precision:** Avro `TransactionEvent` (`simulator/schemas/transaction.avsc`) enforces `DECIMAL(18, 2)` amounts (`bytes` logical decimal) and exact UTC Unix epoch microsecond timestamps (`event_time_epoch_us`), decoded into exact microsecond `TIMESTAMP(6)` values in Flink and Iceberg under `BACKWARD_TRANSITIVE` Schema Registry compatibility.
+- **Bronze (`iceberg.bronze.transactions`):** Append-only history of all **successfully Avro-decoded** Kafka events—retaining exact duplicates, conflicting duplicates, and business-invalid decoded records—along with Kafka traceability columns (`kafka_partition`, `kafka_offset`, `kafka_timestamp`, `ingest_time`). Bronze contains synthetic raw identifiers (`account_id`, `device_id`) and does **not** store undecodable raw Kafka bytes.
+- **Rejected (`iceberg.bronze.transactions_rejected`):** Captures every Avro-decoded record violating business rules (`EMPTY_TRANSACTION_ID`, `EMPTY_ACCOUNT_ID`, `EMPTY_DEVICE_ID`, `INVALID_AMOUNT` for `amount <= 0`, `UNSUPPORTED_CURRENCY` outside `USD/THB/EUR/SGD/JPY`, or `INVALID_EVENT_TIME_EPOCH_US`) with Kafka partition/offset/timestamp metadata.
+- **Malformed Wire-Level Avro:** Flink 1.20's `avro-confluent` format does not support ignoring parse errors. Malformed wire payloads are **never silently discarded**: the Flink job fails explicitly after bounded fixed-delay retries (`FLINK_RESTART_ATTEMPTS=3`), surfacing the deserialization error in `/jobs/<jid>/exceptions`.
+- **Silver (`iceberg.silver.transactions`):** Unpartitioned Iceberg v2 upsert table created by Flink with `PRIMARY KEY (transaction_id) NOT ENFORCED` and `write.upsert.enabled=true` (retaining `year`, `month`, `day`, `hour` as non-partition columns for Gold compatibility).
+  - **Deduplication & Conflict Policy:** Native Flink keyed deduplication (`ROW_NUMBER() OVER (PARTITION BY transaction_id ORDER BY proctime ASC)` bounded by `FLINK_TABLE_STATE_TTL`, default `1 h`) absorbs duplicates in RocksDB so the **first-seen complete record wins** within TTL without constructing mixed/fabricated payloads. After state TTL expiration or stateless replay, **Iceberg v2 equality deletes** on `transaction_id` guarantee global uniqueness (latest replayed complete record wins). Identical `transaction_id`s are expected to represent the same business transaction; Bronze preserves every conflicting payload for audit/reconciliation.
+  - **Late & Out-of-Order Events:** Silver no longer depends on closing a tumbling event-time window. Valid late or out-of-order events are committed immediately on the next checkpoint with their exact original UTC `event_time` without silent watermark drops.
+- **Keyed HMAC-SHA256 Pseudonymization:** A minimal JVM `ScalarFunction` (`docker/flink/udf/HmacPseudonymizeFunction.java`) computes deterministic `ACC-HMAC-<sha256>` and `DEV-HMAC-<sha256>` identifiers using `PII_HMAC_KEY` loaded strictly from TaskManager environment variables inside `open()`. The secret never enters SQL text, Flink execution plans, serialized `Configuration`, or logs. Note that deterministic HMAC is **pseudonymization** (stable joinable tokens reversible/linkable with key access), not irreversible anonymization, and Bronze retains raw synthetic source identifiers.
+- **Durable Checkpoint Recovery:** RocksDB incremental checkpoints write to a dedicated `s3://flink-checkpoints/` bucket (isolated from `s3://warehouse/`) with `RETAIN_ON_CANCELLATION`. Automatic task failures retry via bounded `fixed-delay` restarts; planned stops or cluster restarts restore exact Kafka offsets and RocksDB dedup state via `submit_job.py --restore-path <chk_uri>`. A fresh submission without `--restore-path` resumes from committed Kafka group offsets with empty RocksDB state while Iceberg v2 upserts preserve Silver uniqueness.
 
 ---
 
@@ -30,27 +33,20 @@ A local, reproducible sandbox for a real-time Medallion Lakehouse (Bronze → Si
 
 | Component | Technology | Version / Notes |
 |---|---|---|
-| **Message Broker** | Apache Kafka (KRaft) + Schema Registry | `confluentinc/cp-kafka:8.2.1` (single broker, 3 partitions) |
-| **Stream Processing** | Apache Flink / PyFlink | `1.20.4` (RocksDB incremental backend, S3 checkpoints) |
+| **Message Broker** | Apache Kafka (KRaft) + Schema Registry | `confluentinc/cp-kafka:8.2.1` (single broker, 3 partitions, no failover/HA) |
+| **Stream Processing** | Apache Flink / PyFlink + JVM HMAC UDF | `1.20.4` (RocksDB incremental backend, S3 checkpoints, `fintech-udfs.jar`) |
 | **Table Format & Catalog** | Apache Iceberg v2 + REST Catalog | `1.10.1` REST fixture + PostgreSQL 16 JDBC (`42.7.4`) |
 | **Object Storage** | MinIO | S3-compatible local storage via pinned `pgsty/minio` & `pgsty/mc` drop-in images (`warehouse` & `flink-checkpoints` buckets) |
 | **Query Engine** | Trino | `481` (Iceberg catalog connector) |
-| **Transformations** | dbt-core / dbt-trino | `dbt-core==1.11.11`, `dbt-trino==1.10.2` |
+| **Transformations** | dbt-core / dbt-trino | `dbt-core==1.11.11`, `dbt-trino==1.10.2` (`/opt/venv` isolated container) |
 | **Python Packaging** | Python 3.12 + `uv` | Pinned via `pyproject.toml` and `uv.lock` |
-| **Local Orchestration & CI** | Docker Compose v2 + GitHub Actions | Isolated Compose project support + repeatable E2E smoke test |
-
----
-
-## Prerequisites
-
-- **Docker Desktop** (Windows/macOS) or **Docker Engine + Compose v2** (Linux)
-- **Python 3.12** and **[uv](https://docs.astral.sh/uv/)** on the host machine
+| **Orchestration & CI** | Docker Compose v2 + GitHub Actions | Isolated Compose project support + clean-checkout E2E acceptance suite |
 
 ---
 
 ## Setup & Local Workflow
 
-All routine startup commands preserve existing persistent volumes and tables.
+Routine startup commands preserve existing persistent volumes and tables.
 
 ### 1. Clone and install host dependencies
 
@@ -62,55 +58,39 @@ uv sync --frozen
 
 ### 2. Configure environment variables
 
-Copy `.env.example` to `.env` and populate all required secrets (there are no hardcoded fallback passwords for MinIO, Postgres, or `PII_HASH_SALT`):
+Copy `.env.example` to `.env` and populate all required secrets (`PII_HMAC_KEY`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `ICEBERG_CATALOG_DB_PASSWORD`; existing `.env` files using `PII_HASH_SALT` remain supported as a fallback):
 
 ```bash
 cp .env.example .env
+python -c "import secrets; print(f'AWS_ACCESS_KEY_ID=admin\nAWS_SECRET_ACCESS_KEY={secrets.token_urlsafe(32)}\nAWS_REGION=us-east-1\nAWS_DEFAULT_REGION=us-east-1\nPII_HMAC_KEY={secrets.token_hex(32)}\nICEBERG_CATALOG_DB_NAME=iceberg\nICEBERG_CATALOG_DB_USER=iceberg\nICEBERG_CATALOG_DB_PASSWORD={secrets.token_urlsafe(24)}\nTRINO_USER=admin')"
 ```
 
-You can generate valid local development values in one command (do not commit `.env`):
-
-```bash
-python -c "import secrets; print(f'AWS_ACCESS_KEY_ID=admin\nAWS_SECRET_ACCESS_KEY={secrets.token_urlsafe(32)}\nAWS_REGION=us-east-1\nAWS_DEFAULT_REGION=us-east-1\nPII_HASH_SALT={secrets.token_hex(32)}\nICEBERG_CATALOG_DB_NAME=iceberg\nICEBERG_CATALOG_DB_USER=iceberg\nICEBERG_CATALOG_DB_PASSWORD={secrets.token_urlsafe(24)}\nTRINO_USER=admin')"
-```
-
-### 3. Build custom images and start the stack
+### 3. Build images and start the stack
 
 ```bash
 docker compose -f docker/docker-compose.yml --profile dbt build
 docker compose -f docker/docker-compose.yml up -d
-docker compose -f docker/docker-compose.yml ps
 ```
 
-Starting the stack automatically runs:
-- `minio-init` (creates isolated `warehouse` and `flink-checkpoints` buckets)
-- `kafka-init` (idempotently creates `financial.transactions` with 3 partitions and replication factor 1)
-
-### 4. Initialize Iceberg namespaces and streaming tables
+### 4. Initialize Iceberg namespaces and Bronze tables
 
 ```bash
 uv run python storage/iceberg_init.py
 ```
 
-### 5. Submit the PyFlink streaming job (idempotent)
+### 5. Submit the PyFlink job (idempotent; initializes Iceberg v2 Silver upsert table)
 
 ```bash
 docker compose -f docker/docker-compose.yml exec -T flink-jobmanager python3 /opt/flink/jobs/submit_job.py
 ```
 
-Running this command again while `fintech-kafka-to-iceberg` is active safely skips duplicate submission.
-
 ### 6. Produce transactions
 
-Continuous stream (stop with `Ctrl+C` for graceful drain and flush):
-
 ```bash
+# Continuous synthetic stream (Ctrl+C drains and flushes gracefully):
 uv run python simulator/main_generator.py
-```
 
-Or deterministic finite batch (e.g., 50 seeded events):
-
-```bash
+# Deterministic finite batch:
 uv run python simulator/main_generator.py --max-events 50 --seed 42
 ```
 
@@ -120,101 +100,65 @@ uv run python simulator/main_generator.py --max-events 50 --seed 42
 docker compose -f docker/docker-compose.yml --profile dbt run --rm dbt-runner
 ```
 
-`dbt-runner` waits for committed Silver rows (`storage/wait_for_silver.py`), then runs `dbt debug`, `dbt run --select gold`, and `dbt test --select source:silver gold`.
-
-### 8. Verify data in Trino
+### 8. Verify data in Trino & stop gracefully
 
 ```bash
 docker compose -f docker/docker-compose.yml exec -T trino trino --execute "SELECT count(*) FROM iceberg.bronze.transactions"
 docker compose -f docker/docker-compose.yml exec -T trino trino --execute "SELECT count(*) FROM iceberg.silver.transactions"
-docker compose -f docker/docker-compose.yml exec -T trino trino --execute "SELECT * FROM iceberg.gold.gold_hourly_liquidity ORDER BY hour_bucket DESC, currency LIMIT 10"
-docker compose -f docker/docker-compose.yml exec -T trino trino --execute "SELECT alert_reason, count(*) FROM iceberg.gold.gold_fraud_alerts GROUP BY 1"
-```
-
-### 9. Graceful shutdown (preserves persistent volumes)
-
-```bash
+docker compose -f docker/docker-compose.yml exec -T trino trino --execute "SELECT reject_reason, count(*) FROM iceberg.bronze.transactions_rejected GROUP BY 1"
 docker compose -f docker/docker-compose.yml down
 ```
 
 ---
 
-## Automated Verification & End-to-End Smoke Test
+## Recovery & Malformed Avro Procedures
 
-### Offline behavioral unit tests & static checks
+### Checkpoint Restoration (Planned Stop / Failure Recovery)
+
+1. Identify the latest completed externalized checkpoint path from Flink REST (`http://localhost:8082/jobs/<jid>/checkpoints`, field `latest.completed.external_path`, e.g. `s3://flink-checkpoints/kafka-to-iceberg/<jid>/chk-<N>`).
+2. Cancel the active job if still running: `curl -X PATCH "http://localhost:8082/jobs/<jid>?mode=cancel"`.
+3. Restore the job from the retained checkpoint:
+   ```bash
+   docker compose -f docker/docker-compose.yml exec -T flink-jobmanager \
+     python3 /opt/flink/jobs/submit_job.py --restore-path "s3://flink-checkpoints/kafka-to-iceberg/<jid>/chk-<N>"
+   ```
+
+### Diagnosing & Recovering from Malformed Avro Poison Pills
+
+1. Inspect `/jobs/<jid>/exceptions` on Flink Web UI (`http://localhost:8082`) to confirm the Avro/Schema Registry deserialization error and affected consumer partition.
+2. Inspect the offending record in Kafka (`kafka-console-consumer` / `kafka-consumer-groups --describe --group flink-kafka-to-iceberg`) and archive or quarantine it externally.
+3. Advance the consumer group offset past the bad offset (`kafka-consumer-groups --reset-offsets --to-offset <bad_offset+1> --execute`) and resubmit the job cleanly (`submit_job.py`).
+
+### Rebuilding Pre-Phase-2 Persistent Environments
+
+Phase 2 changes the Bronze/Rejected schemas (adding Kafka traceability columns), converts Silver to an unpartitioned Iceberg v2 primary-key upsert table, and changes pseudonymization to HMAC-SHA256. Existing volumes are **never** deleted automatically. To start fresh on this project only:
 
 ```bash
+docker compose -f docker/docker-compose.yml --profile dbt --profile maintenance down -v
+```
+Then repeat Steps 3–7 above.
+
+---
+
+## Automated Verification
+
+```bash
+# Offline behavioral unit tests + dbt parse
 uv run python -m unittest discover -s tests -p "test_*.py" -v
 cd dbt_lakehouse && uv run dbt parse --profiles-dir . && cd ..
-```
 
-### Full isolated clean-checkout end-to-end smoke test
-
-Runs the entire pipeline (`Simulator → Schema Registry → Kafka → PyFlink → Iceberg Bronze/Silver → Trino → dbt Gold + Tests`) in a disposable Compose project with ephemeral secrets and free host ports, then cleans up only the disposable project:
-
-```bash
+# Full isolated clean-checkout Phase 2 acceptance suite (disposable Compose project)
 uv run python scripts/smoke_test.py --clean-checkout
 ```
 
 ---
 
-## Rebuilding Pre-Phase-1 Tables for Isolated Storage Paths
-
-`CREATE TABLE IF NOT EXISTS` in `storage/iceberg_init.py` does not alter existing tables created before Phase 1 (which previously shared `write.data.path = 's3://warehouse/data'`). Existing persistent volumes are never deleted automatically.
-
-If you have an older local `fintech-realtime-lakehouse` environment and want fresh isolated table locations:
-
-1. Stop only this project's stack and explicitly remove only this project's volumes:
-   ```bash
-   docker compose -f docker/docker-compose.yml --profile dbt --profile maintenance down -v
-   ```
-2. Rebuild images and follow Steps 3–7 above.
-
----
-
-## Project Structure
-
-```text
-.
-├── .github/workflows/ci.yml       # Static checks (PR/push) + manual E2E smoke test
-├── dbt_lakehouse/                 # dbt project for Gold models & Silver/Gold tests on Trino
-│   ├── macros/                    # Schema naming and sargable partition pruning macros
-│   ├── models/gold/               # gold_fraud_alerts, gold_hourly_liquidity, schema.yml
-│   └── tests/                     # Singular SQL assertions on Gold tables
-├── docker/                        # Container definitions & Docker Compose topology
-│   ├── dbt/Dockerfile             # Python 3.12 + uv dbt runner (/opt/venv isolated)
-│   ├── flink/Dockerfile           # Flink 1.20.4 + PyFlink + verified JARs + streaming jobs
-│   ├── iceberg-rest/Dockerfile    # Iceberg REST catalog + verified Postgres JDBC driver
-│   ├── trino/catalog/             # Trino Iceberg REST + MinIO catalog properties
-│   └── docker-compose.yml         # Local services topology (project-scoped, configurable ports)
-├── scripts/
-│   └── smoke_test.py              # Repeatable isolated end-to-end verification harness
-├── simulator/
-│   ├── schemas/transaction.avsc   # Avro transaction event contract
-│   └── main_generator.py          # Kafka Avro producer (continuous & finite modes)
-├── storage/
-│   ├── trino_client.py            # Shared Trino /v1/statement HTTP client
-│   ├── iceberg_init.py            # Isolated Iceberg v2 namespace and table initializer
-│   ├── iceberg_maintenance.py     # Trino Iceberg compaction/expiration (orphan cleanup disabled)
-│   └── wait_for_silver.py         # Condition-based Silver readiness gate
-├── streaming/jobs/
-│   ├── config.py                  # Flink job environment configuration and validation
-│   ├── kafka_to_iceberg.py        # PyFlink Table API Bronze/Rejected/Silver streaming job
-│   └── submit_job.py              # Idempotent Flink job submitter with RUNNING verification
-└── tests/                         # Offline behavioral unit tests (unittest)
-```
-
----
-
-## Remaining Limitations (Deferred to Phases 2 & 3)
+## Remaining Limitations (Deferred to Phase 3)
 
 - **Single-broker Kafka:** No broker failover or high availability.
-- **Window-scoped Silver deduplication:** `kafka_to_iceberg.py` deduplicates within a 1-minute event-time `TUMBLE` window (`GROUP BY window_start, window_end, transaction_id`); duplicates spanning window boundaries or late arrivals past the watermark are not yet addressed (Phase 2).
-- **Malformed Avro rejection:** `bronze.transactions_rejected` only captures SQL-level contract violations (e.g., out-of-range `event_time_epoch_us`); corrupted Avro wire payloads still fail deserialization at the Kafka source (Phase 2).
-- **PII pseudonymization:** Salted SHA-256 is interpolated in Flink SQL (visible in the Flink job graph); HMAC/vault-backed pseudonymization is deferred to Phase 2.
-- **Gold modeling & backfills:** `gold_fraud_alerts` thresholds are not yet currency-normalized, `gold_hourly_liquidity` assumes UTC session timezone in Trino, and incremental backfill vars interact with the 48-hour lookback cutoff (Phase 2).
-- **Iceberg orphan-file cleanup & full maintenance:** `remove_orphan_files` is disabled by default (`ICEBERG_MAINTENANCE_ENABLE_ORPHAN_CLEANUP=false`) until full maintenance validation in Phase 3.
-- **Local-only security posture:** Trino (`ALLOW_ALL`), Kafka (`PLAINTEXT`), Schema Registry, Iceberg REST, and Flink Web UI are unauthenticated and intended strictly for localhost development.
+- **Gold analytics & backfills:** `gold_fraud_alerts` thresholds are not currency-normalized, `gold_hourly_liquidity` assumes UTC session timezone in Trino, and incremental backfill vars interact with the 48-hour lookback window.
+- **Iceberg maintenance:** `remove_orphan_files` remains disabled by default (`ICEBERG_MAINTENANCE_ENABLE_ORPHAN_CLEANUP=false`) until full maintenance validation and equality-delete compaction strategy in Phase 3.
+- **Local security posture:** Trino (`ALLOW_ALL`), Kafka (`PLAINTEXT`), Schema Registry, Iceberg REST, and Flink Web UI are unauthenticated localhost services.
 
 ---
 

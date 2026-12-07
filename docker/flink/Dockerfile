@@ -1,4 +1,14 @@
-FROM flink:1.20.4-scala_2.12-java17
+FROM flink:1.20.4-scala_2.12-java17 AS flink-base
+
+FROM eclipse-temurin:17-jdk-jammy AS udf-builder
+WORKDIR /build
+COPY --from=flink-base /opt/flink/lib/flink-table-api-java-uber-1.20.4.jar /build/flink-table-api.jar
+COPY docker/flink/udf/HmacPseudonymizeFunction.java /build/src/com/fintech/lakehouse/flink/HmacPseudonymizeFunction.java
+RUN mkdir -p /build/classes \
+    && javac -cp /build/flink-table-api.jar -d /build/classes /build/src/com/fintech/lakehouse/flink/HmacPseudonymizeFunction.java \
+    && jar cf /build/fintech-udfs.jar -C /build/classes .
+
+FROM flink-base
 
 USER root
 
@@ -15,6 +25,8 @@ RUN apt-get update \
     && chmod +x /opt/flink/opt/python_lib/pyflink/bin/*.sh
 
 COPY docker/flink/install_jars.py /tmp/install_jars.py
+COPY --from=udf-builder /build/fintech-udfs.jar /opt/flink/usrlib/fintech-udfs.jar
+
 RUN python3 /tmp/install_jars.py \
     && rm -f /tmp/install_jars.py \
     && chown -R flink:flink \

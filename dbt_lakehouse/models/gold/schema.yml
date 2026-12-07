@@ -12,6 +12,7 @@ sources:
           - name: transaction_id
             tests:
               - not_null
+              - unique
           - name: event_time
             tests:
               - not_null

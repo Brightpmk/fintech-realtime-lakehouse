@@ -1,13 +1,13 @@
-"""Idempotent submission helper for the PyFlink kafka_to_iceberg streaming job.
+"""Idempotent submission and checkpoint-restore helper for kafka_to_iceberg.py.
 
-Runs inside the Flink JobManager container (or any host with ``flink`` CLI and
-access to the Flink REST API). Prevents duplicate job submissions by inspecting
-``/jobs/overview`` before invoking ``flink run -d`` and verifies the submitted
-job transitions cleanly to ``RUNNING``.
+Prevents duplicate submissions by inspecting ``/jobs/overview``, supports
+explicit checkpoint/savepoint restoration via ``--restore-path`` (or
+``FLINK_RESTORE_PATH``), and verifies the submitted job reaches ``RUNNING``.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import logging
 import os
@@ -52,8 +52,6 @@ def find_active_job(
     *,
     get_json: Callable[[str], dict[str, Any]] = fetch_json,
 ) -> dict[str, Any] | None:
-    """Return an active Flink job matching ``job_name`` if one is already running."""
-
     payload = get_json(f"{rest_url.rstrip('/')}/jobs/overview")
     for job in payload.get("jobs") or []:
         if job.get("name") == job_name and str(job.get("state", "")).upper() in ACTIVE_JOB_STATES:
@@ -69,38 +67,27 @@ def wait_for_available_slots(
     poll_interval_seconds: float = 2.0,
     get_json: Callable[[str], dict[str, Any]] = fetch_json,
 ) -> dict[str, Any]:
-    """Wait until at least one TaskManager is registered with enough free slots."""
-
     deadline = time.monotonic() + max(0.1, timeout_seconds)
-    last_overview: dict[str, Any] | None = None
-    last_error: str | None = None
+    last_error = "no response yet"
 
     while True:
         try:
             overview = get_json(f"{rest_url.rstrip('/')}/overview")
-            last_overview = overview
-            taskmanagers = int(overview.get("taskmanagers", 0))
-            slots_available = int(overview.get("slots-available", 0))
-            if taskmanagers >= 1 and slots_available >= required_slots:
+            if int(overview.get("taskmanagers", 0)) >= 1 and int(overview.get("slots-available", 0)) >= required_slots:
                 return overview
             last_error = (
-                f"taskmanagers={taskmanagers}, slots-available={slots_available}, "
-                f"required={required_slots}"
+                f"taskmanagers={overview.get('taskmanagers', 0)}, "
+                f"slots-available={overview.get('slots-available', 0)}, required={required_slots}"
             )
         except FlinkSubmissionError as exc:
             last_error = str(exc)
 
         if time.monotonic() >= deadline:
             raise FlinkSubmissionError(
-                f"Flink cluster did not have {required_slots} available slot(s) within "
-                f"{timeout_seconds:.0f}s (last status: {last_error}, overview={last_overview})"
+                f"Flink cluster did not provide {required_slots} free slot(s) within "
+                f"{timeout_seconds:.0f}s ({last_error})"
             )
         time.sleep(poll_interval_seconds)
-
-
-def extract_job_id(output: str) -> str | None:
-    match = JOB_ID_PATTERN.search(output)
-    return match.group(1) if match else None
 
 
 def verify_job_running(
@@ -112,8 +99,6 @@ def verify_job_running(
     poll_interval_seconds: float = 1.5,
     get_json: Callable[[str], dict[str, Any]] = fetch_json,
 ) -> dict[str, Any]:
-    """Verify the newly submitted job reaches RUNNING and does not fail on startup."""
-
     base = rest_url.rstrip("/")
     deadline = time.monotonic() + max(0.1, timeout_seconds)
     last_state = "UNKNOWN"
@@ -134,7 +119,11 @@ def verify_job_running(
             state = str(job_info.get("state", "")).upper()
             last_state = state
             if state == "RUNNING":
-                return {"jid": job_info.get("jid") or job_id, "name": job_info.get("name") or job_name, "state": state}
+                return {
+                    "jid": job_info.get("jid") or job_id,
+                    "name": job_info.get("name") or job_name,
+                    "state": state,
+                }
             if state in TERMINAL_FAILURE_STATES or state == "RESTARTING":
                 details = _fetch_exception_summary(base, job_info.get("jid") or job_id, get_json)
                 raise FlinkSubmissionError(
@@ -155,13 +144,11 @@ def _fetch_exception_summary(
     get_json: Callable[[str], dict[str, Any]],
 ) -> str:
     if not job_id:
-        return "no job_id available for exception lookup"
+        return "no job_id available"
     try:
         exc_payload = get_json(f"{rest_url}/jobs/{job_id}/exceptions")
         root = exc_payload.get("root-exception")
-        if root:
-            return str(root).splitlines()[0]
-        return json.dumps(exc_payload)[:500]
+        return str(root).splitlines()[0] if root else json.dumps(exc_payload)[:500]
     except Exception as exc:
         return f"unable to fetch exceptions ({exc})"
 
@@ -171,13 +158,14 @@ def submit_job(
     config: JobConfig,
     rest_url: str,
     job_script: Path,
+    restore_path: str | None = None,
     flink_binary: str = "flink",
     slot_wait_timeout_seconds: float = 60.0,
     startup_verify_timeout_seconds: float = 30.0,
     get_json: Callable[[str], dict[str, Any]] = fetch_json,
     run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, Any]:
-    """Submit ``job_script`` idempotently and confirm the Flink job is RUNNING."""
+    """Submit ``job_script`` idempotently, optionally restoring from a checkpoint/savepoint."""
 
     if not job_script.exists():
         raise FlinkSubmissionError(f"PyFlink job script not found: {job_script}")
@@ -195,6 +183,7 @@ def submit_job(
             "jid": existing.get("jid"),
             "name": existing.get("name"),
             "state": existing.get("state"),
+            "restored_from": None,
         }
 
     wait_for_available_slots(
@@ -204,7 +193,11 @@ def submit_job(
         get_json=get_json,
     )
 
-    cmd = [flink_binary, "run", "-d", "-py", str(job_script)]
+    cmd = [flink_binary, "run", "-d"]
+    if restore_path:
+        cmd.extend(["-s", restore_path])
+    cmd.extend(["-py", str(job_script)])
+
     LOGGER.info("Submitting PyFlink job '%s': %s", config.job_name, " ".join(cmd))
     proc = run_cmd(cmd, capture_output=True, text=True, timeout=180)
     combined_output = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
@@ -214,7 +207,8 @@ def submit_job(
             f"flink run exited with code {proc.returncode}:\n{combined_output}"
         )
 
-    job_id = extract_job_id(combined_output)
+    match = JOB_ID_PATTERN.search(combined_output)
+    job_id = match.group(1) if match else None
     running = verify_job_running(
         rest_url,
         job_id=job_id,
@@ -222,20 +216,28 @@ def submit_job(
         timeout_seconds=startup_verify_timeout_seconds,
         get_json=get_json,
     )
-    LOGGER.info(
-        "Flink job '%s' is RUNNING (jid=%s).",
-        running["name"],
-        running["jid"],
-    )
+    LOGGER.info("Flink job '%s' is RUNNING (jid=%s).", running["name"], running["jid"])
     return {
         "submitted": True,
         "jid": running["jid"],
         "name": running["name"],
         "state": running["state"],
+        "restored_from": restore_path,
     }
 
 
-def main() -> None:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Submit or restore the PyFlink streaming job")
+    parser.add_argument(
+        "--restore-path",
+        default=os.getenv("FLINK_RESTORE_PATH") or None,
+        help="Optional Flink checkpoint or savepoint URI (e.g. s3://flink-checkpoints/.../chk-N).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
     logging.basicConfig(
         level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
@@ -249,6 +251,7 @@ def main() -> None:
             config=config,
             rest_url=rest_url,
             job_script=job_script,
+            restore_path=args.restore_path,
         )
         print(json.dumps(result))
     except Exception as exc:

@@ -13,7 +13,6 @@ class FlinkSubmitBehavioralTests(unittest.TestCase):
             job_name="fintech-kafka-to-iceberg",
             s3_access_key_id="k",
             s3_secret_access_key="s",
-            pii_hash_salt="0123456789abcdef0123456789abcdef",
             parallelism=2,
         )
 
@@ -89,6 +88,47 @@ class FlinkSubmitBehavioralTests(unittest.TestCase):
         self.assertTrue(result["submitted"])
         self.assertEqual(result["jid"], jid)
         self.assertEqual(result["state"], "RUNNING")
+
+    def test_submits_with_checkpoint_restore_flag_when_restore_path_given(self) -> None:
+        jid = "33333333333333333333333333333333"
+        restore_uri = "s3://flink-checkpoints/kafka-to-iceberg/old/chk-2"
+        captured_cmd: list[str] = []
+
+        def fake_get(url: str) -> dict:
+            if url.endswith("/jobs/overview"):
+                return {"jobs": []}
+            if url.endswith("/overview"):
+                return {"taskmanagers": 1, "slots-available": 4}
+            if url.endswith(f"/jobs/{jid}"):
+                return {"jid": jid, "name": "fintech-kafka-to-iceberg", "state": "RUNNING"}
+            raise AssertionError(f"Unexpected REST call: {url}")
+
+        def fake_run(cmd, **_kwargs):
+            captured_cmd.extend(cmd)
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=f"Job has been submitted with JobID {jid}\n",
+                stderr="",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "kafka_to_iceberg.py"
+            script.write_text("# dummy", encoding="utf-8")
+
+            result = submit_job(
+                config=self._config(),
+                rest_url="http://flink.test:8081",
+                job_script=script,
+                restore_path=restore_uri,
+                get_json=fake_get,
+                run_cmd=fake_run,
+            )
+
+        self.assertTrue(result["submitted"])
+        self.assertEqual(result["restored_from"], restore_uri)
+        self.assertIn("-s", captured_cmd)
+        self.assertIn(restore_uri, captured_cmd)
 
     def test_propagates_cli_submission_failure(self) -> None:
         def fake_get(url: str) -> dict:

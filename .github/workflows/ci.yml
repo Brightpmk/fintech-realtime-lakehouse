@@ -48,7 +48,7 @@ jobs:
         env:
           AWS_ACCESS_KEY_ID: ci-check-key
           AWS_SECRET_ACCESS_KEY: ci-check-secret
-          PII_HASH_SALT: 0123456789abcdef0123456789abcdef
+          PII_HMAC_KEY: 0123456789abcdef0123456789abcdef
           ICEBERG_CATALOG_DB_PASSWORD: ci-check-db-password
         run: docker compose -f docker/docker-compose.yml --profile dbt --profile maintenance config --quiet
 

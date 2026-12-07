@@ -46,69 +46,53 @@ class KafkaToIcebergConfigTests(unittest.TestCase):
             s3_endpoint="http://minio:9000",
             s3_access_key_id="test-key",
             s3_secret_access_key="test-secret",
-            pii_hash_salt="0123456789abcdef0123456789abcdef",
-            dedup_window_minutes=1,
-            watermark_lateness_seconds=5,
+            table_state_ttl="1 h",
+            restart_attempts=3,
+            restart_delay_seconds=5,
             wait_for_job=wait_for_job,
         )
 
     def test_sql_literal_escapes_single_quotes(self) -> None:
         self.assertEqual(job.sql_literal("topic's-value"), "'topic''s-value'")
 
-    def test_sql_identifier_accepts_safe_names(self) -> None:
+    def test_sql_identifier_accepts_and_rejects_names(self) -> None:
         self.assertEqual(job.sql_identifier("iceberg_catalog_1"), "iceberg_catalog_1")
-
-    def test_sql_identifier_rejects_unsafe_names(self) -> None:
         for value in ("", "1iceberg", "iceberg-rest", "iceberg.gold", "iceberg;drop"):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError):
                     job.sql_identifier(value)
 
-    def test_normalize_pipeline_jars_accepts_paths_and_uris(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            jar_path = Path(tmp_dir) / "flink-connector.jar"
-            jar_path.touch()
-
-            normalized = job._normalize_pipeline_jars(
-                f"{jar_path};https://repo.example/flink-iceberg.jar"
-            )
-
-        self.assertIsNotNone(normalized)
-        assert normalized is not None
-        self.assertIn(jar_path.resolve().as_uri(), normalized)
-        self.assertIn("https://repo.example/flink-iceberg.jar", normalized)
-
-    def test_discover_pipeline_jars_scans_directory(self) -> None:
+    def test_normalize_and_discover_pipeline_jars(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             jars_dir = Path(tmp_dir)
-            first_jar = jars_dir / "a.jar"
-            second_jar = jars_dir / "b.jar"
-            first_jar.touch()
-            second_jar.touch()
+            a_jar = jars_dir / "a.jar"
+            b_jar = jars_dir / "b.jar"
+            a_jar.touch()
+            b_jar.touch()
+
+            normalized = job._normalize_pipeline_jars(f"{a_jar};https://repo.example/x.jar")
+            self.assertIsNotNone(normalized)
+            assert normalized is not None
+            self.assertIn(a_jar.resolve().as_uri(), normalized)
+            self.assertIn("https://repo.example/x.jar", normalized)
 
             discovered = job._discover_pipeline_jars(jars_dir)
+            self.assertEqual(discovered, ";".join([a_jar.resolve().as_uri(), b_jar.resolve().as_uri()]))
 
-        self.assertIsNotNone(discovered)
-        assert discovered is not None
-        self.assertEqual(
-            discovered,
-            ";".join([first_jar.resolve().as_uri(), second_jar.resolve().as_uri()]),
-        )
-
-    def test_job_config_from_env_clamps_operational_values(self) -> None:
+    def test_job_config_from_env_validates_and_does_not_store_hmac_secret(self) -> None:
+        secret = "super-secret-hmac-key-0123456789abcdef"
         env = {
             "FLINK_JOB_NAME": "custom-fintech-job",
             "KAFKA_TOPIC": "financial.test",
-            "DEDUP_WINDOW_MINUTES": "0",
-            "WATERMARK_LATENESS_SECONDS": "-20",
             "FLINK_PARALLELISM": "0",
             "FLINK_CHECKPOINT_INTERVAL_MS": "100",
             "FLINK_CHECKPOINT_TIMEOUT_MS": "100",
-            "FLINK_TABLE_STATE_TTL": "42 min",
-            "FLINK_SOURCE_IDLE_TIMEOUT": "15 s",
+            "FLINK_TABLE_STATE_TTL": "30 min",
+            "FLINK_RESTART_ATTEMPTS": "-2",
+            "FLINK_RESTART_DELAY_SECONDS": "0",
             "AWS_ACCESS_KEY_ID": "test-key",
             "AWS_SECRET_ACCESS_KEY": "test-secret",
-            "PII_HASH_SALT": "0123456789abcdef0123456789abcdef",
+            "PII_HMAC_KEY": secret,
             "FLINK_WAIT_FOR_JOB": "true",
         }
 
@@ -118,83 +102,84 @@ class KafkaToIcebergConfigTests(unittest.TestCase):
         self.assertEqual(config.job_name, "custom-fintech-job")
         self.assertEqual(config.source_topic, "financial.test")
         self.assertEqual(config.schema_registry_subject, "financial.test-value")
-        self.assertEqual(config.dedup_window_minutes, 1)
-        self.assertEqual(config.watermark_lateness_seconds, 0)
         self.assertEqual(config.parallelism, 1)
         self.assertEqual(config.checkpoint_interval_ms, 1_000)
         self.assertEqual(config.checkpoint_timeout_ms, 10_000)
         self.assertEqual(config.checkpoint_dir, "s3://flink-checkpoints/kafka-to-iceberg")
-        self.assertEqual(config.table_state_ttl, "42 min")
-        self.assertEqual(config.source_idle_timeout, "15 s")
+        self.assertEqual(config.table_state_ttl, "30 min")
+        self.assertEqual(config.restart_attempts, 0)
+        self.assertEqual(config.restart_delay_seconds, 1)
         self.assertTrue(config.wait_for_job)
+        self.assertNotIn(secret, repr(config))
 
-    def test_default_state_ttl_calculation(self) -> None:
-        env = {
-            "DEDUP_WINDOW_MINUTES": "1",
-            "WATERMARK_LATENESS_SECONDS": "20",
-            "AWS_ACCESS_KEY_ID": "test-key",
-            "AWS_SECRET_ACCESS_KEY": "test-secret",
-            "PII_HASH_SALT": "0123456789abcdef0123456789abcdef",
-        }
-        with patch.dict(os.environ, env, clear=True):
-            config = job.JobConfig.from_env()
-        self.assertEqual(config.table_state_ttl, "7 min")
+    def test_pii_hmac_key_validation_and_legacy_fallback(self) -> None:
+        base = {"AWS_ACCESS_KEY_ID": "k", "AWS_SECRET_ACCESS_KEY": "s"}
 
-    def test_pii_hash_salt_validation(self) -> None:
-        base_env = {
-            "AWS_ACCESS_KEY_ID": "test-key",
-            "AWS_SECRET_ACCESS_KEY": "test-secret",
-        }
-
-        with patch.dict(os.environ, base_env, clear=True):
-            with self.assertRaisesRegex(ValueError, "PII_HASH_SALT environment variable is required"):
+        with patch.dict(os.environ, base, clear=True):
+            with self.assertRaisesRegex(ValueError, "PII_HMAC_KEY environment variable is required"):
                 job.JobConfig.from_env()
 
-        env_short = {**base_env, "PII_HASH_SALT": "0123456789abcdef0123456789abcde"}
-        with patch.dict(os.environ, env_short, clear=True):
-            with self.assertRaisesRegex(ValueError, "PII_HASH_SALT must be at least 32 hex characters"):
+        with patch.dict(os.environ, {**base, "PII_HMAC_KEY": "too-short"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "at least 32 characters"):
                 job.JobConfig.from_env()
 
-        env_non_hex = {**base_env, "PII_HASH_SALT": "0123456789abcdef0123456789abcdeg"}
-        with patch.dict(os.environ, env_non_hex, clear=True):
-            with self.assertRaisesRegex(ValueError, "PII_HASH_SALT must be at least 32 hex characters"):
-                job.JobConfig.from_env()
+        with patch.dict(os.environ, {**base, "PII_HASH_SALT": "0123456789abcdef0123456789abcdef"}, clear=True):
+            cfg = job.JobConfig.from_env()
+            self.assertEqual(cfg.table_state_ttl, "1 h")
 
-    def test_register_kafka_source_and_catalog_execute_expected_sql(self) -> None:
+    def test_sql_pipeline_registers_udf_validation_upsert_table_and_hides_secret(self) -> None:
+        secret = "9f8e7d6c5b4a39281716151413121110"
         fake_env = FakeTableEnv()
         config = self._valid_config()
 
-        job.register_kafka_source(fake_env, config)
-        job.register_iceberg_catalog_and_tables(fake_env, config)
+        with patch.dict(os.environ, {"PII_HMAC_KEY": secret}):
+            job.register_udfs(fake_env)
+            job.register_kafka_source(fake_env, config)
+            job.register_iceberg_catalog_and_tables(fake_env, config)
+            job.submit_medallion_inserts(fake_env, config)
 
-        self.assertEqual(len(fake_env.executed_sql), 4)
-        source_ddl, valid_view, invalid_view, catalog_ddl = fake_env.executed_sql
+        all_sql = "\n".join(fake_env.executed_sql + fake_env.statement_set.inserts)
+        self.assertNotIn(secret, all_sql)
+        self.assertNotIn("SHA2(", all_sql)
+        self.assertNotIn("TUMBLE(", all_sql)
 
-        self.assertIn("CREATE TABLE financial_transactions_raw", source_ddl)
-        self.assertIn("'properties.bootstrap.servers' = 'kafka:29092'", source_ddl)
-        self.assertIn("WATERMARK FOR event_time AS event_time - INTERVAL '5' SECOND", source_ddl)
-        self.assertIn("CREATE TEMPORARY VIEW financial_transactions_valid", valid_view)
-        self.assertIn("CREATE TEMPORARY VIEW financial_transactions_invalid", invalid_view)
-        self.assertIn("CREATE CATALOG iceberg WITH", catalog_ddl)
-        self.assertIn("'warehouse' = 's3://warehouse/'", catalog_ddl)
+        udf_sql = fake_env.executed_sql[0]
+        self.assertIn("hmac_pseudonymize", udf_sql)
+        self.assertIn(job.HMAC_UDF_CLASS, udf_sql)
 
-    def test_submit_medallion_inserts_routes_three_sinks_detached_by_default(self) -> None:
-        fake_env = FakeTableEnv()
-        config = self._valid_config(wait_for_job=False)
+        source_ddl = fake_env.executed_sql[1]
+        self.assertIn("kafka_partition INT METADATA FROM 'partition' VIRTUAL", source_ddl)
+        self.assertIn("kafka_offset BIGINT METADATA FROM 'offset' VIRTUAL", source_ddl)
+        self.assertIn("kafka_timestamp TIMESTAMP_LTZ(3) METADATA FROM 'timestamp' VIRTUAL", source_ddl)
+        self.assertIn("AS TIMESTAMP(6)", source_ddl)
 
-        job.submit_medallion_inserts(fake_env, config)
+        eval_view = fake_env.executed_sql[2]
+        for reason in (
+            "EMPTY_TRANSACTION_ID",
+            "EMPTY_ACCOUNT_ID",
+            "EMPTY_DEVICE_ID",
+            "INVALID_AMOUNT",
+            "UNSUPPORTED_CURRENCY",
+            "INVALID_EVENT_TIME_EPOCH_US",
+        ):
+            self.assertIn(reason, eval_view)
 
+        silver_ddl = fake_env.executed_sql[5]
+        self.assertIn("PRIMARY KEY (transaction_id) NOT ENFORCED", silver_ddl)
+        self.assertIn("'write.upsert.enabled' = 'true'", silver_ddl)
+        self.assertNotIn("PARTITIONED BY", silver_ddl)
+
+        bronze_sql, rejected_sql, silver_sql = fake_env.statement_set.inserts
         self.assertTrue(fake_env.statement_set.executed)
         self.assertFalse(fake_env.statement_set.waited)
-        self.assertEqual(len(fake_env.statement_set.inserts), 3)
-        bronze_sql, rejected_sql, silver_sql = fake_env.statement_set.inserts
-
         self.assertIn("INSERT INTO iceberg.bronze.transactions", bronze_sql)
-        self.assertIn("FROM financial_transactions_valid", bronze_sql)
+        self.assertNotIn("WHERE reject_reason IS NULL", bronze_sql)
         self.assertIn("INSERT INTO iceberg.bronze.transactions_rejected", rejected_sql)
-        self.assertIn("FROM financial_transactions_invalid", rejected_sql)
-        self.assertIn("INSERT INTO iceberg.silver.transactions", silver_sql)
-        self.assertIn("GROUP BY window_start, window_end, transaction_id", silver_sql)
+        self.assertIn("WHERE reject_reason IS NOT NULL", rejected_sql)
+        self.assertIn("INSERT INTO iceberg.silver.transactions /*+ OPTIONS('upsert-enabled'='true') */", silver_sql)
+        self.assertIn("ROW_NUMBER() OVER (", silver_sql)
+        self.assertIn("hmac_pseudonymize('ACC-HMAC-', account_id)", silver_sql)
+        self.assertIn("hmac_pseudonymize('DEV-HMAC-', device_id)", silver_sql)
 
 
 if __name__ == "__main__":

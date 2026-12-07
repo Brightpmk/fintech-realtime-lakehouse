@@ -62,24 +62,32 @@ class DockerComposeConfigTests(unittest.TestCase):
         self.assertIn("POSTGRES_JDBC_VERSION=42.7.4", dockerfile)
         self.assertIn("sha256sum -c -", dockerfile)
 
-    def test_flink_image_installs_verified_connectors_and_job_sources(self) -> None:
+    def test_flink_image_installs_verified_connectors_udf_and_job_sources(self) -> None:
         compose = self._load_compose()
         jm = compose["services"]["flink-jobmanager"]
         tm = compose["services"]["flink-taskmanager"]
 
         self.assertNotIn("volumes", jm)
         self.assertNotIn("volumes", tm)
+        self.assertNotIn("build", tm)
         self.assertEqual(jm["build"]["context"], "..")
         self.assertEqual(jm["build"]["dockerfile"], "docker/flink/Dockerfile")
         self.assertEqual(
             jm["environment"]["FLINK_CHECKPOINT_DIR"],
             "${FLINK_CHECKPOINT_DIR:-s3://flink-checkpoints/kafka-to-iceberg}",
         )
+        self.assertIn("PII_HMAC_KEY", jm["environment"])
+        self.assertIn("FLINK_TABLE_STATE_TTL", jm["environment"])
+        self.assertIn("FLINK_RESTART_ATTEMPTS", jm["environment"])
+        self.assertNotIn("FLINK_DEDUP_WINDOW_MINUTES", jm["environment"])
+        self.assertNotIn("FLINK_WATERMARK_LATENESS_SECONDS", jm["environment"])
 
         dockerfile = Path("docker/flink/Dockerfile").read_text(encoding="utf-8")
         install_script = Path("docker/flink/install_jars.py").read_text(encoding="utf-8")
         self.assertIn("flink-s3-fs-hadoop-*.jar", dockerfile)
         self.assertIn("install_jars.py", dockerfile)
+        self.assertIn("HmacPseudonymizeFunction.java", dockerfile)
+        self.assertIn("fintech-udfs.jar", dockerfile)
         self.assertIn("COPY --chown=flink:flink streaming/jobs/ /opt/flink/jobs/", dockerfile)
         for expected_jar in (
             "hadoop-client-api-3.3.6.jar",

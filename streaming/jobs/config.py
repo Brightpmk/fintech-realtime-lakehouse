@@ -1,9 +1,8 @@
-"""Job configuration logic for Flink streaming jobs."""
+"""Runtime configuration for the PyFlink kafka_to_iceberg streaming job."""
 
 from __future__ import annotations
 
 import logging
-import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,14 +12,14 @@ LOGGER = logging.getLogger("fintech.kafka-to-iceberg-config")
 
 @dataclass(frozen=True)
 class JobConfig:
-    """Runtime configuration loaded from environment variables."""
+    """Validated runtime configuration loaded from environment variables."""
 
     job_name: str = "fintech-kafka-to-iceberg"
     kafka_bootstrap_servers: str = "localhost:9092"
     schema_registry_url: str = "http://localhost:8081"
     source_topic: str = "financial.transactions"
     schema_registry_subject: str = "financial.transactions-value"
-    consumer_group_id: str = "flink-kafka-to-iceberg-phase4"
+    consumer_group_id: str = "flink-kafka-to-iceberg"
     startup_mode: str = "group-offsets"
     iceberg_catalog_name: str = "iceberg"
     iceberg_rest_uri: str = "http://localhost:8181"
@@ -29,9 +28,6 @@ class JobConfig:
     s3_access_key_id: str | None = None
     s3_secret_access_key: str | None = None
     s3_region: str = "us-east-1"
-    pii_hash_salt: str | None = None
-    dedup_window_minutes: int = 1
-    watermark_lateness_seconds: int = 5
     checkpoint_interval_ms: int = 60_000
     checkpoint_min_pause_ms: int = 10_000
     checkpoint_timeout_ms: int = 120_000
@@ -39,51 +35,35 @@ class JobConfig:
     rocksdb_local_dir: str = "/tmp/flink/rocksdb/kafka-to-iceberg"
     parallelism: int = 2
     pipeline_jars: str | None = None
-    table_state_ttl: str = "7 min"
-    source_idle_timeout: str = "30 s"
+    table_state_ttl: str = "1 h"
+    restart_attempts: int = 3
+    restart_delay_seconds: int = 5
     wait_for_job: bool = False
     log_level: str = "INFO"
 
     @classmethod
     def from_env(cls) -> "JobConfig":
-        """Create a config object from env vars with local-safe defaults."""
+        """Create a validated JobConfig from environment variables.
+
+        Validates that ``PII_HMAC_KEY`` (or legacy ``PII_HASH_SALT``) is present
+        and strong without storing the secret value on JobConfig or forwarding
+        it into Flink SQL or serialized Flink Configuration objects.
+        """
 
         source_topic = os.getenv("KAFKA_TOPIC", cls.source_topic)
-        dedup_window_minutes = max(
-            1,
-            _int_env(
-                "FLINK_DEDUP_WINDOW_MINUTES",
-                _int_env("DEDUP_WINDOW_MINUTES", cls.dedup_window_minutes),
-            ),
-        )
-        watermark_lateness_seconds = max(
-            0,
-            _int_env(
-                "FLINK_WATERMARK_LATENESS_SECONDS",
-                _int_env("WATERMARK_LATENESS_SECONDS", cls.watermark_lateness_seconds),
-            ),
-        )
-        default_state_ttl_minutes = (
-            dedup_window_minutes
-            + math.ceil(watermark_lateness_seconds / 60)
-            + 5
-        )
-
         s3_access_key_id = os.getenv("AWS_ACCESS_KEY_ID")
         s3_secret_access_key = os.getenv("AWS_SECRET_ACCESS_KEY")
-        pii_hash_salt = os.getenv("PII_HASH_SALT")
+        hmac_key = os.getenv("PII_HMAC_KEY") or os.getenv("PII_HASH_SALT")
 
         if not s3_access_key_id:
             raise ValueError("AWS_ACCESS_KEY_ID environment variable is required")
         if not s3_secret_access_key:
             raise ValueError("AWS_SECRET_ACCESS_KEY environment variable is required")
-        if not pii_hash_salt:
-            raise ValueError("PII_HASH_SALT environment variable is required")
-        if len(pii_hash_salt) < 32 or not all(
-            c in "0123456789abcdefABCDEF" for c in pii_hash_salt
-        ):
+        if not hmac_key:
+            raise ValueError("PII_HMAC_KEY environment variable is required")
+        if len(hmac_key) < 32:
             raise ValueError(
-                "PII_HASH_SALT must be at least 32 hex characters. "
+                "PII_HMAC_KEY must be at least 32 characters. "
                 'Generate one with: python -c "import secrets; print(secrets.token_hex(32))"'
             )
 
@@ -117,9 +97,6 @@ class JobConfig:
             s3_access_key_id=s3_access_key_id,
             s3_secret_access_key=s3_secret_access_key,
             s3_region=os.getenv("AWS_REGION", cls.s3_region),
-            pii_hash_salt=pii_hash_salt,
-            dedup_window_minutes=dedup_window_minutes,
-            watermark_lateness_seconds=watermark_lateness_seconds,
             checkpoint_interval_ms=max(
                 1_000,
                 _int_env("FLINK_CHECKPOINT_INTERVAL_MS", cls.checkpoint_interval_ms),
@@ -145,13 +122,11 @@ class JobConfig:
                     Path(os.getenv("FLINK_JARS_DIR", "/opt/flink/usrlib"))
                 )
             ),
-            table_state_ttl=os.getenv(
-                "FLINK_TABLE_STATE_TTL",
-                f"{default_state_ttl_minutes} min",
-            ),
-            source_idle_timeout=os.getenv(
-                "FLINK_SOURCE_IDLE_TIMEOUT",
-                cls.source_idle_timeout,
+            table_state_ttl=os.getenv("FLINK_TABLE_STATE_TTL", cls.table_state_ttl),
+            restart_attempts=max(0, _int_env("FLINK_RESTART_ATTEMPTS", cls.restart_attempts)),
+            restart_delay_seconds=max(
+                1,
+                _int_env("FLINK_RESTART_DELAY_SECONDS", cls.restart_delay_seconds),
             ),
             wait_for_job=_bool_env("FLINK_WAIT_FOR_JOB", cls.wait_for_job),
             log_level=os.getenv("LOG_LEVEL", cls.log_level),
