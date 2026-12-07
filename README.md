@@ -125,9 +125,9 @@ docker compose -f docker/docker-compose.yml down
 
 ### Diagnosing & Recovering from Malformed Avro Poison Pills
 
-1. Inspect `/jobs/<jid>/exceptions` on Flink Web UI (`http://localhost:8082`) to confirm the Avro/Schema Registry deserialization error and affected consumer partition.
-2. Inspect the offending record in Kafka (`kafka-console-consumer` / `kafka-consumer-groups --describe --group flink-kafka-to-iceberg`) and archive or quarantine it externally.
-3. Advance the consumer group offset past the bad offset (`kafka-consumer-groups --reset-offsets --to-offset <bad_offset+1> --execute`) and resubmit the job cleanly (`submit_job.py`).
+1. Inspect `/jobs/<jid>/exceptions` on Flink Web UI (`http://localhost:8082`) to confirm the Avro/Schema Registry deserialization error.
+2. Identify the stalled partition and uncommitted offset with `kafka-consumer-groups --bootstrap-server kafka:29092 --describe --group flink-kafka-to-iceberg`, then inspect and archive the single bad record with `kafka-console-consumer --bootstrap-server kafka:29092 --topic financial.transactions --partition <P> --offset <O> --max-messages 1 --formatter-property print.key=true --formatter-property print.offset=true`.
+3. Reset **only the affected partition** past the bad offset (`kafka-consumer-groups --bootstrap-server kafka:29092 --group flink-kafka-to-iceberg --topic financial.transactions:<P> --reset-offsets --to-offset <O+1> --execute`) and resubmit the job cleanly (`submit_job.py`).
 
 ### Rebuilding Pre-Phase-2 Persistent Environments
 

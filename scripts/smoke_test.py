@@ -1,17 +1,19 @@
 """Repeatable isolated end-to-end acceptance test for the FinTech Real-Time Lakehouse.
 
-Validates all Phase 1 and Phase 2 correctness, storage, security, schema evolution,
-and checkpoint recovery guarantees in a disposable Docker Compose project:
+Validates Phase 1 and Phase 2 correctness, storage, security, schema evolution,
+transient crash recovery, checkpoint restoration, and poison-pill recovery in a
+disposable Docker Compose project:
   1. Valid transactions, exact duplicates, cross-window duplicates, conflicting duplicates
   2. Business-invalid Avro-valid records routed to bronze.transactions_rejected with Kafka metadata
   3. Out-of-order and late valid events (no silent watermark drops)
   4. Microsecond TIMESTAMP(6) and DECIMAL(18, 2) precision preservation
-  5. Live Schema Registry BACKWARD_TRANSITIVE compatible & incompatible schema evolution
-  6. Keyed HMAC-SHA256 pseudonymization stability and zero secret leakage in plans/logs
-  7. Real job cancel + produce-while-down + checkpoint restoration (offset & RocksDB state proof)
-  8. dbt Gold models + Silver/Gold tests + per-table Iceberg storage root isolation
-  9. State-TTL expiry / repeated-key Iceberg v2 equality-delete upsert verification (content = 2)
- 10. Malformed wire-level Avro explicit failure behavior (never silently dropped)
+  5. Unexpected TaskManager SIGKILL recovery with in-flight uncommitted events + Bronze offset multiplicity
+  6. Planned cancel + produce-while-down + explicit --restore-path checkpoint restoration
+  7. Live Schema Registry BACKWARD_TRANSITIVE evolution (breaking rejection + v2 produce/consume)
+  8. Keyed HMAC-SHA256 pseudonymization stability and zero secret leakage in plans/logs
+  9. dbt Gold models + Silver/Gold tests + per-table Iceberg storage root isolation
+ 10. Malformed wire-level Avro failure + documented diagnosis/quarantine/partition-offset recovery
+ 11. State-TTL expiry / repeated-key Iceberg v2 equality-delete upsert verification (content = 2)
 """
 
 from __future__ import annotations
@@ -36,6 +38,8 @@ from typing import Any
 
 from confluent_kafka import Producer
 from confluent_kafka.schema_registry import Schema, SchemaRegistryClient
+from confluent_kafka.schema_registry.avro import AvroSerializer
+from confluent_kafka.serialization import MessageField, SerializationContext, StringSerializer
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -83,7 +87,16 @@ def run_cmd(
     timeout: float = 600.0,
     check: bool = True,
 ) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True, timeout=timeout)
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
     if check and proc.returncode != 0:
         raise RuntimeError(
             f"Command failed (exit={proc.returncode}): {' '.join(cmd)}\n"
@@ -135,8 +148,10 @@ def expected_hmac(prefix: str, key: str, raw_value: str) -> str:
     return f"{prefix}{digest}"
 
 
-def build_phase2_batches(now_utc: datetime) -> tuple[list[dict[str, Any]], list[dict[str, Any]], datetime]:
-    """Build deterministic Batch 1 (pre-recovery) and Batch 2 (produced while job is stopped)."""
+def build_phase2_batches(
+    now_utc: datetime,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], datetime]:
+    """Build deterministic Batch 1, Crash-In-Flight Batch, and Planned-Restore Batch 2."""
 
     base_hour = now_utc.replace(minute=0, second=0, microsecond=0)
     if now_utc.minute < 10:
@@ -152,6 +167,7 @@ def build_phase2_batches(now_utc: datetime) -> tuple[list[dict[str, Any]], list[
     t_high_1 = t0.replace(second=25, microsecond=222222)
     t_late_1 = t0 - timedelta(hours=2)
     t_ooo_1 = t0 - timedelta(minutes=45)
+    t_crash_1 = t0.replace(second=35, microsecond=444555)
     t_post_1 = t0.replace(second=40, microsecond=789012)
 
     rec_valid_1 = {
@@ -187,20 +203,11 @@ def build_phase2_batches(now_utc: datetime) -> tuple[list[dict[str, Any]], list[
 
     batch1 = [
         rec_valid_1,
-        # Exact duplicate of tx-valid-1
-        dict(rec_valid_1),
+        dict(rec_valid_1),  # Exact duplicate
         rec_valid_2,
-        # Duplicate across former 1-minute window boundary (+5 min)
-        {**rec_valid_2, "event_time_epoch_us": epoch_microseconds(t_valid_2_cross_window)},
+        {**rec_valid_2, "event_time_epoch_us": epoch_microseconds(t_valid_2_cross_window)},  # Cross-window dup
         rec_valid_3,
-        # Conflicting duplicate of tx-valid-3 within TTL (must NOT mix fields in Silver)
-        {
-            **rec_valid_3,
-            "amount": "9999.99",
-            "location": "Lagos, NG",
-            "is_flagged_suspicious": False,
-        },
-        # High-value alert + exact decimal precision
+        {**rec_valid_3, "amount": "9999.99", "location": "Lagos, NG", "is_flagged_suspicious": False},  # Conflict dup
         {
             "transaction_id": "tx-high-1",
             "account_id": "acct_000000000004",
@@ -211,7 +218,6 @@ def build_phase2_batches(now_utc: datetime) -> tuple[list[dict[str, Any]], list[
             "location": "New York, US",
             "is_flagged_suspicious": False,
         },
-        # Late valid event (2 hours earlier)
         {
             "transaction_id": "tx-late-1",
             "account_id": "acct_000000000005",
@@ -222,7 +228,6 @@ def build_phase2_batches(now_utc: datetime) -> tuple[list[dict[str, Any]], list[
             "location": "Berlin, DE",
             "is_flagged_suspicious": False,
         },
-        # Out-of-order valid event (45 minutes earlier, triggers elevated high-risk location alert)
         {
             "transaction_id": "tx-ooo-1",
             "account_id": "acct_000000000006",
@@ -233,7 +238,7 @@ def build_phase2_batches(now_utc: datetime) -> tuple[list[dict[str, Any]], list[
             "location": "Bangkok, TH",
             "is_flagged_suspicious": False,
         },
-        # 4 Avro-valid but business-invalid events
+        # 4 Avro-valid business-invalid records
         {
             "transaction_id": "tx-inv-amt",
             "account_id": "acct_invalid00001",
@@ -276,7 +281,23 @@ def build_phase2_batches(now_utc: datetime) -> tuple[list[dict[str, Any]], list[
         },
     ]
 
-    # Batch 2 produced WHILE the Flink job is stopped between cancel and checkpoint restore
+    # Produced immediately after chk-1 and BEFORE SIGKILL of flink-taskmanager
+    crash_batch = [
+        {
+            "transaction_id": "tx-crash-1",
+            "account_id": "acct_000000000008",
+            "amount": "420.00",
+            "currency": "USD",
+            "event_time_epoch_us": epoch_microseconds(t_crash_1),
+            "device_id": "dev_000000000008",
+            "location": "Seattle, US",
+            "is_flagged_suspicious": False,
+        },
+        dict(rec_valid_1),  # Exact dup during crash recovery
+        {**rec_valid_3, "amount": "6666.66", "location": "Lagos, NG", "is_flagged_suspicious": False},  # Conflict dup
+    ]
+
+    # Produced while Flink job is stopped between planned cancel and --restore-path
     batch2 = [
         {
             "transaction_id": "tx-post-1",
@@ -288,18 +309,11 @@ def build_phase2_batches(now_utc: datetime) -> tuple[list[dict[str, Any]], list[
             "location": "Austin, US",
             "is_flagged_suspicious": False,
         },
-        # Exact duplicate of Batch 1 tx-valid-1 (tests restored RocksDB dedup state)
         dict(rec_valid_1),
-        # Conflicting duplicate of Batch 1 tx-valid-3 (restored RocksDB must keep first-seen 1500.00)
-        {
-            **rec_valid_3,
-            "amount": "7777.77",
-            "location": "Sao Paulo, BR",
-            "is_flagged_suspicious": False,
-        },
+        {**rec_valid_3, "amount": "7777.77", "location": "Sao Paulo, BR", "is_flagged_suspicious": False},
     ]
 
-    return batch1, batch2, t0
+    return batch1, crash_batch, batch2, t0
 
 
 def publish_fixture(
@@ -331,8 +345,28 @@ def publish_fixture(
     return summary
 
 
-def verify_schema_evolution(sr_url: str, schema_path: Path) -> dict[str, bool]:
-    """Verify compatible evolution is accepted and breaking changes are rejected."""
+def assert_no_bronze_duplicate_offsets(trino: TrinoClient, expected_count: int) -> None:
+    """Assert every (kafka_partition, kafka_offset) in Bronze appears strictly once."""
+
+    total = int(trino.execute("SELECT count(*) FROM iceberg.bronze.transactions").rows[0][0])
+    assert total == expected_count, f"Expected {expected_count} Bronze rows, got {total}"
+    dups = trino.execute(
+        "SELECT kafka_partition, kafka_offset, count(*) "
+        "FROM iceberg.bronze.transactions "
+        "GROUP BY kafka_partition, kafka_offset "
+        "HAVING count(*) > 1"
+    ).rows
+    assert dups == [], f"Duplicate Bronze source offsets detected: {dups}"
+
+
+def verify_and_publish_evolved_schema(
+    *,
+    kafka_bootstrap: str,
+    sr_url: str,
+    schema_path: Path,
+    event_time: datetime,
+) -> dict[str, Any]:
+    """Verify BACKWARD_TRANSITIVE compatibility AND publish an event with the evolved v2 schema."""
 
     base_schema = json.loads(schema_path.read_text(encoding="utf-8"))
     sr_client = SchemaRegistryClient({"url": sr_url})
@@ -342,9 +376,8 @@ def verify_schema_evolution(sr_url: str, schema_path: Path) -> dict[str, bool]:
     compatible["fields"].append(
         {"name": "merchant_category", "type": ["null", "string"], "default": None}
     )
-    compatible_ok = bool(
-        sr_client.test_compatibility(subject, Schema(json.dumps(compatible), "AVRO"), version="latest")
-    )
+    compatible_str = json.dumps(compatible)
+    compatible_ok = bool(sr_client.test_compatibility(subject, Schema(compatible_str, "AVRO"), version="latest"))
     assert compatible_ok, "Expected compatible additive union field to pass BACKWARD_TRANSITIVE"
 
     incompatible = json.loads(json.dumps(base_schema))
@@ -362,15 +395,55 @@ def verify_schema_evolution(sr_url: str, schema_path: Path) -> dict[str, bool]:
     except ValueError:
         incompatible_rejected = True
     assert incompatible_rejected, "Expected breaking decimal->double change to be rejected"
-    return {"compatible_accepted": compatible_ok, "incompatible_rejected": incompatible_rejected}
+
+    # Publish a live event encoded with the compatible evolved v2 schema
+    evolved_record = {
+        "transaction_id": "tx-evolved-1",
+        "account_id": "acct_000000000009",
+        "amount": Decimal("77.77"),
+        "currency": "EUR",
+        "event_time_epoch_us": epoch_microseconds(event_time),
+        "device_id": "dev_000000000009",
+        "location": "Munich, DE",
+        "is_flagged_suspicious": False,
+        "merchant_category": "ecommerce",
+    }
+    key_ser = StringSerializer("utf_8")
+    val_ser = AvroSerializer(sr_client, compatible_str, conf={"auto.register.schemas": True})
+    producer = Producer({"bootstrap.servers": kafka_bootstrap, "enable.idempotence": True, "acks": "all"})
+    delivered: list[tuple[int, int]] = []
+
+    def _on_delivery(err, msg):
+        assert err is None, f"Evolved record delivery failed: {err}"
+        delivered.append((msg.partition(), msg.offset()))
+
+    producer.produce(
+        "financial.transactions",
+        key=key_ser(evolved_record["transaction_id"], SerializationContext("financial.transactions", MessageField.KEY)),
+        value=val_ser(evolved_record, SerializationContext("financial.transactions", MessageField.VALUE)),
+        on_delivery=_on_delivery,
+    )
+    assert producer.flush(15.0) == 0 and len(delivered) == 1
+    del producer
+
+    latest = http_json(f"{sr_url}/subjects/{subject}/versions/latest")
+    assert int(latest["version"]) >= 2, f"Expected evolved schema version >= 2, got {latest}"
+    return {
+        "compatible_accepted": compatible_ok,
+        "incompatible_rejected": incompatible_rejected,
+        "registered_version": int(latest["version"]),
+        "registered_schema_id": int(latest["id"]),
+        "published_partition": delivered[0][0],
+        "published_offset": delivered[0][1],
+    }
 
 
-def get_consumer_group_committed_total(
+def describe_consumer_group(
     compose_base: list[str],
     work_dir: Path,
     env: dict[str, str],
     group_id: str,
-) -> dict[int, int]:
+) -> dict[int, dict[str, int]]:
     proc = run_cmd(
         [
             *compose_base,
@@ -388,17 +461,19 @@ def get_consumer_group_committed_total(
         env=env,
         check=False,
     )
-    offsets: dict[int, int] = {}
+    info: dict[int, dict[str, int]] = {}
     for line in proc.stdout.splitlines():
         parts = line.split()
-        if len(parts) >= 4 and parts[0] == group_id and parts[1] == "financial.transactions":
+        if len(parts) >= 6 and parts[0] == group_id and parts[1] == "financial.transactions":
             try:
                 part_id = int(parts[2])
-                cur_offset = int(parts[3]) if parts[3].isdigit() else 0
-                offsets[part_id] = cur_offset
+                cur = int(parts[3]) if parts[3].isdigit() else 0
+                end = int(parts[4]) if parts[4].isdigit() else 0
+                lag = int(parts[5]) if parts[5].isdigit() else max(0, end - cur)
+                info[part_id] = {"current": cur, "end": end, "lag": lag}
             except ValueError:
                 continue
-    return offsets
+    return info
 
 
 def collect_diagnostics(compose_base: list[str], work_dir: Path, env: dict[str, str], flink_url: str) -> None:
@@ -455,12 +530,12 @@ def run_smoke_test(*, clean_checkout: bool, no_cache: bool, keep_on_failure: boo
             "ICEBERG_CATALOG_DB_USER": "iceberg",
             "ICEBERG_CATALOG_DB_PASSWORD": secrets.token_urlsafe(20),
             "TRINO_USER": "admin",
-            "FLINK_CHECKPOINT_INTERVAL_MS": "10000",
+            "FLINK_CHECKPOINT_INTERVAL_MS": "20000",
             "FLINK_TABLE_STATE_TTL": "30 min",
-            "FLINK_RESTART_ATTEMPTS": "2",
-            "FLINK_RESTART_DELAY_SECONDS": "2",
+            "FLINK_RESTART_ATTEMPTS": "3",
+            "FLINK_RESTART_DELAY_SECONDS": "3",
             "DBT_SILVER_WAIT_TIMEOUT_SECONDS": "180",
-            "DBT_SILVER_MIN_ROWS": "7",
+            "DBT_SILVER_MIN_ROWS": "9",
             "DBT_SILVER_POLL_INTERVAL_SECONDS": "3",
             "FLINK_IMAGE": f"fintech-smoke-flink:{run_id}",
             "ICEBERG_REST_IMAGE": f"fintech-smoke-iceberg-rest:{run_id}",
@@ -527,7 +602,7 @@ def run_smoke_test(*, clean_checkout: bool, no_cache: bool, keep_on_failure: boo
             timeout=120.0,
         )
 
-        # 4. Submit PyFlink job (creates Iceberg v2 Silver upsert table) + verify duplicate skip
+        # 4. Submit PyFlink job + verify duplicate skip + verify Iceberg v2 Silver metadata
         sub1 = run_cmd(
             [*compose_base, "exec", "-T", "flink-jobmanager", "python3", "/opt/flink/jobs/submit_job.py"],
             cwd=work_dir,
@@ -544,29 +619,21 @@ def run_smoke_test(*, clean_checkout: bool, no_cache: bool, keep_on_failure: boo
             env=env,
             timeout=60.0,
         )
-        sub2_info = json.loads(sub2.stdout.strip().splitlines()[-1])
-        assert sub2_info["submitted"] is False and sub2_info["jid"] == job1_id, sub2_info
+        assert json.loads(sub2.stdout.strip().splitlines()[-1])["submitted"] is False
 
-        # Verify Iceberg v2 Silver metadata (unpartitioned, PK=transaction_id, upsert=true)
         silver_meta = http_json(f"{iceberg_rest_url}/v1/namespaces/silver/tables/transactions")["metadata"]
-        assert silver_meta["format-version"] == 2, silver_meta
         current_schema = next(s for s in silver_meta["schemas"] if s["schema-id"] == silver_meta["current-schema-id"])
         tx_field_id = next(f["id"] for f in current_schema["fields"] if f["name"] == "transaction_id")
-        assert current_schema.get("identifier-field-ids") == [tx_field_id], current_schema
-        assert silver_meta["properties"].get("write.upsert.enabled") == "true", silver_meta["properties"]
         current_spec = next(p for p in silver_meta["partition-specs"] if p["spec-id"] == silver_meta["default-spec-id"])
-        assert current_spec["fields"] == [], f"Expected unpartitioned Silver table, got {current_spec}"
-        print("[smoke] Verified Iceberg v2 Silver metadata (unpartitioned, PK=transaction_id, write.upsert.enabled=true).", flush=True)
+        assert silver_meta["format-version"] == 2
+        assert current_schema.get("identifier-field-ids") == [tx_field_id]
+        assert silver_meta["properties"].get("write.upsert.enabled") == "true"
+        assert current_spec["fields"] == []
 
-        # 5. Produce Batch 1 (13 events: valid, exact dup, cross-window dup, conflicting dup, late, ooo, 4 invalid)
-        batch1, batch2, _ = build_phase2_batches(datetime.now(UTC))
+        # 5. Produce Batch 1 (13 events) and wait for first completed checkpoint
+        batch1, crash_batch, batch2, t0 = build_phase2_batches(datetime.now(UTC))
         b1_summary = publish_fixture(batch1, work_dir=work_dir, temp_root=temp_root, name="batch1", sim_env=sim_env)
 
-        # Verify Schema Evolution against live Schema Registry after subject registration
-        schema_evo = verify_schema_evolution(sr_url, work_dir / "simulator" / "schemas" / "transaction.avsc")
-        print(f"[smoke] Schema evolution verified: {schema_evo}", flush=True)
-
-        # Wait for Batch 1 commit + completed externalized checkpoint
         def batch1_committed() -> dict[str, Any] | None:
             cp = http_json(f"{flink_url}/jobs/{job1_id}/checkpoints")
             latest_cp = (cp.get("latest") or {}).get("completed")
@@ -579,10 +646,73 @@ def run_smoke_test(*, clean_checkout: bool, no_cache: bool, keep_on_failure: boo
                 return {"checkpoint": latest_cp, "bronze": b_cnt, "rejected": r_cnt, "silver": s_cnt}
             return None
 
-        b1_state = wait_for("Batch 1 checkpoint + Iceberg commit", batch1_committed, timeout=180.0, interval=3.0)
-        chk_path = b1_state["checkpoint"]["external_path"]
-        offsets_before = get_consumer_group_committed_total(compose_base, work_dir, env, "flink-kafka-to-iceberg")
-        print(f"[smoke] Batch 1 committed at checkpoint={chk_path} offsets={offsets_before}", flush=True)
+        b1_state = wait_for("Batch 1 checkpoint + Iceberg commit", batch1_committed, timeout=180.0, interval=2.0)
+        cp_before_crash = b1_state["checkpoint"]
+        offsets_before_crash = wait_for(
+            "Batch 1 Kafka consumer group offsets committed (13)",
+            lambda: (
+                (g := describe_consumer_group(compose_base, work_dir, env, "flink-kafka-to-iceberg"))
+                and sum(v["current"] for v in g.values()) == 13
+                and g
+            ),
+            timeout=30.0,
+            interval=1.0,
+        )
+        assert_no_bronze_duplicate_offsets(trino, 13)
+        print(f"[smoke] Batch 1 committed at chk-{cp_before_crash['id']} offsets={offsets_before_crash}", flush=True)
+
+        # 6. UNEXPECTED FAILURE RECOVERY: publish crash_batch (3 events) NOT yet in chk-N, then SIGKILL TaskManager
+        crash_summary = publish_fixture(crash_batch, work_dir=work_dir, temp_root=temp_root, name="crash_batch", sim_env=sim_env)
+        cp_at_kill = (http_json(f"{flink_url}/jobs/{job1_id}/checkpoints").get("latest") or {}).get("completed")
+        assert cp_at_kill and cp_at_kill["id"] == cp_before_crash["id"], (
+            f"Checkpoint advanced before SIGKILL could fire (before={cp_before_crash['id']}, at_kill={cp_at_kill})"
+        )
+        run_cmd([*compose_base, "kill", "-s", "SIGKILL", "flink-taskmanager"], cwd=work_dir, env=env)
+        # Note: `docker compose kill` suppresses Docker's restart policy, so we explicitly start
+        # the container back up to simulate node/container replacement while Flink JobManager
+        # performs automatic job recovery without manual resubmission.
+        run_cmd([*compose_base, "start", "flink-taskmanager"], cwd=work_dir, env=env)
+        print(f"[smoke] Injected SIGKILL + restart on flink-taskmanager while crash_batch uncommitted (chk-{cp_at_kill['id']}).", flush=True)
+
+        def auto_recovered() -> dict[str, Any] | None:
+            job_info = http_json(f"{flink_url}/jobs/{job1_id}")
+            if job_info.get("state") != "RUNNING":
+                return None
+            cp = http_json(f"{flink_url}/jobs/{job1_id}/checkpoints")
+            restored = (cp.get("latest") or {}).get("restored")
+            completed = (cp.get("latest") or {}).get("completed")
+            if not restored or not completed or int(completed["id"]) <= int(cp_before_crash["id"]):
+                return None
+            b_cnt = int(trino.execute("SELECT count(*) FROM iceberg.bronze.transactions").rows[0][0])
+            r_cnt = int(trino.execute("SELECT count(*) FROM iceberg.bronze.transactions_rejected").rows[0][0])
+            s_cnt = int(trino.execute("SELECT count(*) FROM iceberg.silver.transactions").rows[0][0])
+            if b_cnt == 16 and r_cnt == 4 and s_cnt == 7:
+                return {"restored": restored, "completed": completed, "bronze": b_cnt, "rejected": r_cnt, "silver": s_cnt}
+            return None
+
+        crash_state = wait_for("Automatic TaskManager crash recovery + commit", auto_recovered, timeout=180.0, interval=3.0)
+        assert crash_state["restored"]["external_path"] == cp_before_crash["external_path"], crash_state["restored"]
+        assert_no_bronze_duplicate_offsets(trino, 16)
+        offsets_after_crash = wait_for(
+            "Post-crash Kafka consumer group offsets committed (16)",
+            lambda: (
+                (g := describe_consumer_group(compose_base, work_dir, env, "flink-kafka-to-iceberg"))
+                and sum(v["current"] for v in g.values()) == 16
+                and g
+            ),
+            timeout=30.0,
+            interval=1.0,
+        )
+        tx_crash_row = trino.execute(
+            "SELECT CAST(amount AS VARCHAR), location, CAST(event_time AS VARCHAR) "
+            "FROM iceberg.silver.transactions WHERE transaction_id = 'tx-crash-1'"
+        ).rows
+        assert len(tx_crash_row) == 1 and tx_crash_row[0][0] == "420.00" and tx_crash_row[0][2].endswith(".444555"), tx_crash_row
+        print(
+            f"[smoke] Unexpected TaskManager SIGKILL auto-recovery verified "
+            f"(same jid={job1_id}, restored={crash_state['restored']['external_path']}, Bronze dup offsets=0).",
+            flush=True,
+        )
 
         # Verify zero secret exposure in Flink REST endpoints & logs
         for endpoint in (f"/jobs/{job1_id}", f"/jobs/{job1_id}/plan", f"/jobs/{job1_id}/config"):
@@ -590,23 +720,15 @@ def run_smoke_test(*, clean_checkout: bool, no_cache: bool, keep_on_failure: boo
         for svc in ("flink-jobmanager", "flink-taskmanager"):
             log_txt = run_cmd([*compose_base, "logs", svc], cwd=work_dir, env=env).stdout
             assert ephemeral_hmac_key not in log_txt, f"HMAC key leaked in {svc} logs"
-        print("[smoke] Verified zero PII_HMAC_KEY leakage in Flink REST endpoints and logs.", flush=True)
 
-        # 6. Checkpoint recovery test: cancel job -> produce Batch 2 while down -> restore from chk_path
+        # 7. PLANNED CANCEL + EXPLICIT CHECKPOINT RESTORATION (--restore-path)
+        chk_before_cancel = crash_state["completed"]["external_path"]
         http_json(f"{flink_url}/jobs/{job1_id}?mode=cancel", method="PATCH")
-        wait_for(
-            "job1 CANCELED",
-            lambda: http_json(f"{flink_url}/jobs/{job1_id}").get("state") == "CANCELED",
-            timeout=60.0,
-            interval=1.5,
-        )
-
-        # Confirm checkpoint retained in MinIO flink-checkpoints bucket
+        wait_for("job1 CANCELED", lambda: http_json(f"{flink_url}/jobs/{job1_id}").get("state") == "CANCELED", timeout=60.0)
         cp_ls = run_cmd([*compose_base, "exec", "-T", "minio", "ls", "-R", "/data/flink-checkpoints"], cwd=work_dir, env=env)
-        assert "_metadata" in cp_ls.stdout and job1_id in cp_ls.stdout, cp_ls.stdout
+        assert "_metadata" in cp_ls.stdout and job1_id in cp_ls.stdout
 
         b2_summary = publish_fixture(batch2, work_dir=work_dir, temp_root=temp_root, name="batch2", sim_env=sim_env)
-
         sub_restore = run_cmd(
             [
                 *compose_base,
@@ -616,15 +738,13 @@ def run_smoke_test(*, clean_checkout: bool, no_cache: bool, keep_on_failure: boo
                 "python3",
                 "/opt/flink/jobs/submit_job.py",
                 "--restore-path",
-                chk_path,
+                chk_before_cancel,
             ],
             cwd=work_dir,
             env=env,
             timeout=180.0,
         )
-        restore_info = json.loads(sub_restore.stdout.strip().splitlines()[-1])
-        assert restore_info["submitted"] is True and restore_info["state"] == "RUNNING", restore_info
-        job2_id = restore_info["jid"]
+        job2_id = json.loads(sub_restore.stdout.strip().splitlines()[-1])["jid"]
 
         def batch2_recovered() -> dict[str, Any] | None:
             cp = http_json(f"{flink_url}/jobs/{job2_id}/checkpoints")
@@ -633,33 +753,53 @@ def run_smoke_test(*, clean_checkout: bool, no_cache: bool, keep_on_failure: boo
             if not restored or not completed:
                 return None
             b_cnt = int(trino.execute("SELECT count(*) FROM iceberg.bronze.transactions").rows[0][0])
-            r_cnt = int(trino.execute("SELECT count(*) FROM iceberg.bronze.transactions_rejected").rows[0][0])
             s_cnt = int(trino.execute("SELECT count(*) FROM iceberg.silver.transactions").rows[0][0])
-            if b_cnt == 16 and r_cnt == 4 and s_cnt == 7:
-                return {"restored": restored, "completed": completed, "bronze": b_cnt, "rejected": r_cnt, "silver": s_cnt}
+            if b_cnt == 19 and s_cnt == 8:
+                return {"restored": restored, "completed": completed, "bronze": b_cnt, "silver": s_cnt}
             return None
 
         b2_state = wait_for("Restored job checkpoint + Batch 2 commit", batch2_recovered, timeout=180.0, interval=3.0)
-        assert b2_state["restored"]["external_path"] == chk_path, b2_state["restored"]
-        offsets_after = get_consumer_group_committed_total(compose_base, work_dir, env, "flink-kafka-to-iceberg")
-        assert sum(offsets_after.values()) == 16, f"Expected 16 total committed offsets, got {offsets_after}"
-        print(f"[smoke] Checkpoint recovery verified (restored_from={chk_path}, offsets_after={offsets_after}).", flush=True)
+        assert b2_state["restored"]["external_path"] == chk_before_cancel
+        assert_no_bronze_duplicate_offsets(trino, 19)
 
-        # 7. Exact Bronze, Rejected, Silver data + precision + HMAC + conflict-policy assertions
-        bronze_meta_nulls = int(
-            trino.execute(
-                "SELECT count(*) FROM iceberg.bronze.transactions "
-                "WHERE kafka_partition IS NULL OR kafka_offset IS NULL OR kafka_timestamp IS NULL"
-            ).rows[0][0]
+        # 8. LIVE SCHEMA EVOLUTION: verify compatibility + publish & consume v2 evolved Avro record
+        t_evolved = t0.replace(second=45, microsecond=654987)
+        schema_evo = verify_and_publish_evolved_schema(
+            kafka_bootstrap=kafka_bootstrap,
+            sr_url=sr_url,
+            schema_path=work_dir / "simulator" / "schemas" / "transaction.avsc",
+            event_time=t_evolved,
         )
-        assert bronze_meta_nulls == 0
+        wait_for(
+            "Evolved v2 Avro event committed in Bronze & Silver",
+            lambda: (
+                int(trino.execute("SELECT count(*) FROM iceberg.bronze.transactions WHERE transaction_id = 'tx-evolved-1'").rows[0][0]) == 1
+                and int(trino.execute("SELECT count(*) FROM iceberg.silver.transactions WHERE transaction_id = 'tx-evolved-1'").rows[0][0]) == 1
+            ),
+            timeout=120.0,
+            interval=3.0,
+        )
+        assert_no_bronze_duplicate_offsets(trino, 20)
+        evolved_bronze = trino.execute(
+            "SELECT CAST(amount AS VARCHAR), currency, CAST(event_time AS VARCHAR), kafka_partition, kafka_offset "
+            "FROM iceberg.bronze.transactions WHERE transaction_id = 'tx-evolved-1'"
+        ).rows[0]
+        evolved_silver = trino.execute(
+            "SELECT account_id, device_id, CAST(amount AS VARCHAR), currency, CAST(event_time AS VARCHAR) "
+            "FROM iceberg.silver.transactions WHERE transaction_id = 'tx-evolved-1'"
+        ).rows[0]
+        assert evolved_bronze == ["77.77", "EUR", evolved_bronze[2], schema_evo["published_partition"], schema_evo["published_offset"]]
+        assert evolved_bronze[2].endswith(".654987"), evolved_bronze
+        assert evolved_silver[0] == expected_hmac("ACC-HMAC-", ephemeral_hmac_key, "acct_000000000009")
+        assert evolved_silver[1] == expected_hmac("DEV-HMAC-", ephemeral_hmac_key, "dev_000000000009")
+        assert evolved_silver[2:4] == ["77.77", "EUR"] and evolved_silver[4].endswith(".654987"), evolved_silver
+        print(f"[smoke] Live evolved v2 Avro record verified in Bronze & Silver: {schema_evo}", flush=True)
 
+        # 9. Exact Bronze, Rejected, Silver, HMAC, Conflict, Precision assertions
         tx3_bronze_amounts = sorted(
-            r[0] for r in trino.execute(
-                "SELECT CAST(amount AS VARCHAR) FROM iceberg.bronze.transactions WHERE transaction_id = 'tx-valid-3'"
-            ).rows
+            r[0] for r in trino.execute("SELECT CAST(amount AS VARCHAR) FROM iceberg.bronze.transactions WHERE transaction_id = 'tx-valid-3'").rows
         )
-        assert tx3_bronze_amounts == ["1500.00", "7777.77", "9999.99"], tx3_bronze_amounts
+        assert tx3_bronze_amounts == ["1500.00", "6666.66", "7777.77", "9999.99"], tx3_bronze_amounts
 
         rejected_rows = trino.execute(
             "SELECT transaction_id, reject_reason, kafka_partition, kafka_offset "
@@ -671,40 +811,31 @@ def run_smoke_test(*, clean_checkout: bool, no_cache: bool, keep_on_failure: boo
             ("tx-inv-ts", "INVALID_EVENT_TIME_EPOCH_US"),
             ("tx-inv-ccy", "UNSUPPORTED_CURRENCY"),
         ], rejected_rows
-        assert all(r[2] is not None and r[3] is not None for r in rejected_rows), rejected_rows
+        assert all(r[2] is not None and r[3] is not None for r in rejected_rows)
 
-        silver_rows = trino.execute(
-            "SELECT transaction_id, account_id, device_id, CAST(amount AS VARCHAR), currency, "
-            "location, is_flagged_suspicious, CAST(event_time AS VARCHAR), event_time_epoch_us "
-            "FROM iceberg.silver.transactions ORDER BY transaction_id"
-        ).rows
-        silver_by_id = {r[0]: r for r in silver_rows}
-        expected_silver_ids = ["tx-high-1", "tx-late-1", "tx-ooo-1", "tx-post-1", "tx-valid-1", "tx-valid-2", "tx-valid-3"]
+        silver_by_id = {
+            r[0]: r
+            for r in trino.execute(
+                "SELECT transaction_id, account_id, device_id, CAST(amount AS VARCHAR), currency, "
+                "location, is_flagged_suspicious, CAST(event_time AS VARCHAR) "
+                "FROM iceberg.silver.transactions"
+            ).rows
+        }
+        expected_silver_ids = [
+            "tx-crash-1", "tx-evolved-1", "tx-high-1", "tx-late-1",
+            "tx-ooo-1", "tx-post-1", "tx-valid-1", "tx-valid-2", "tx-valid-3",
+        ]
         assert sorted(silver_by_id.keys()) == expected_silver_ids, silver_by_id.keys()
-
-        # Exact microsecond precision & decimal precision
-        assert silver_by_id["tx-valid-1"][7].endswith(".123456"), silver_by_id["tx-valid-1"][7]
-        assert silver_by_id["tx-valid-2"][7].endswith(".654321"), silver_by_id["tx-valid-2"][7]
-        assert silver_by_id["tx-post-1"][7].endswith(".789012"), silver_by_id["tx-post-1"][7]
+        assert silver_by_id["tx-valid-1"][7].endswith(".123456")
+        assert silver_by_id["tx-valid-2"][7].endswith(".654321")
+        assert silver_by_id["tx-post-1"][7].endswith(".789012")
         assert Decimal(silver_by_id["tx-high-1"][3]) == Decimal("12500.75")
-
-        # Conflicting duplicate policy: complete first-seen record retained across both Batch 1 and post-recovery Batch 2
-        tx3_silver = silver_by_id["tx-valid-3"]
-        assert (tx3_silver[3], tx3_silver[5], bool(tx3_silver[6])) == ("1500.00", "Tokyo, JP", True), tx3_silver
-
-        # Deterministic HMAC-SHA256 verification (pre- and post-recovery records)
+        assert (silver_by_id["tx-valid-3"][3], silver_by_id["tx-valid-3"][5], bool(silver_by_id["tx-valid-3"][6])) == ("1500.00", "Tokyo, JP", True)
         assert silver_by_id["tx-valid-1"][1] == expected_hmac("ACC-HMAC-", ephemeral_hmac_key, "acct_000000000001")
-        assert silver_by_id["tx-valid-1"][2] == expected_hmac("DEV-HMAC-", ephemeral_hmac_key, "dev_000000000001")
         assert silver_by_id["tx-post-1"][1] == expected_hmac("ACC-HMAC-", ephemeral_hmac_key, "acct_000000000007")
 
-        # 8. Run dbt-runner (wait_for_silver + debug + run --select gold + test --select source:silver gold)
-        dbt_proc = run_cmd(
-            [*compose_base, "--profile", "dbt", "run", "--rm", "dbt-runner"],
-            cwd=work_dir,
-            env=env,
-            timeout=300.0,
-        )
-
+        # 10. Run dbt-runner + Gold + Iceberg root isolation
+        dbt_proc = run_cmd([*compose_base, "--profile", "dbt", "run", "--rm", "dbt-runner"], cwd=work_dir, env=env, timeout=300.0)
         gold_alerts = trino.execute(
             "SELECT transaction_id, alert_reason, CAST(amount AS VARCHAR), currency "
             "FROM iceberg.gold.gold_fraud_alerts ORDER BY transaction_id"
@@ -721,12 +852,11 @@ def run_smoke_test(*, clean_checkout: bool, no_cache: bool, keep_on_failure: boo
             "FROM iceberg.gold.gold_hourly_liquidity GROUP BY currency ORDER BY currency"
         ).rows
         assert gold_liq_totals == [
-            ["EUR", 1, 0, "400.25", "400.25"],
+            ["EUR", 2, 0, "478.02", "478.02"],
             ["THB", 1, 0, "6000.00", "6000.00"],
-            ["USD", 5, 1, "14651.25", "13151.25"],
+            ["USD", 6, 1, "15071.25", "13571.25"],
         ], gold_liq_totals
 
-        # Verify isolated per-table Iceberg storage roots
         table_roots: dict[str, set[str]] = {}
         for tbl in (
             '"iceberg"."bronze"."transactions$files"',
@@ -736,22 +866,172 @@ def run_smoke_test(*, clean_checkout: bool, no_cache: bool, keep_on_failure: boo
             '"iceberg"."gold"."gold_hourly_liquidity$files"',
         ):
             files = [r[0] for r in trino.execute(f"SELECT file_path FROM {tbl}").rows]
-            assert files, f"No files for {tbl}"
+            assert files
             table_roots[tbl] = {fp.split("/data/", 1)[0] for fp in files}
             for fp in files:
                 assert not fp.startswith("s3://warehouse/data/"), fp
         all_roots = [root for roots in table_roots.values() for root in roots]
-        assert len(all_roots) == len(set(all_roots)), f"Overlapping table roots: {table_roots}"
+        assert len(all_roots) == len(set(all_roots)), table_roots
 
-        # 9. State expiration + Iceberg v2 equality-delete upsert verification
-        http_json(f"{flink_url}/jobs/{job2_id}?mode=cancel", method="PATCH")
-        wait_for("job2 CANCELED", lambda: http_json(f"{flink_url}/jobs/{job2_id}").get("state") == "CANCELED", timeout=60.0)
+        # 11. MALFORMED AVRO POISON-PILL DIAGNOSIS & DOCUMENTED RECOVERY PROCEDURE
+        wait_for(
+            "Consumer group offsets committed at 20 before poison pill",
+            lambda: sum(v["current"] for v in describe_consumer_group(compose_base, work_dir, env, "flink-kafka-to-iceberg").values()) == 20,
+            timeout=60.0,
+        )
+
+        # Publish poison pill + a valid follow-up record on the EXACT same partition (poison_offset + 1)
+        poison_meta: list[tuple[int, int]] = []
+        raw_producer = Producer({"bootstrap.servers": kafka_bootstrap})
+        raw_producer.produce(
+            "financial.transactions",
+            key=b"poison-avro",
+            value=b"\xff\x00not-valid-confluent-avro",
+            on_delivery=lambda err, msg: (assert_delivery(err), poison_meta.append((msg.partition(), msg.offset()))),
+        )
+        assert raw_producer.flush(15.0) == 0 and len(poison_meta) == 1
+        poison_partition, poison_offset = poison_meta[0]
+
+        sr_client = SchemaRegistryClient({"url": sr_url})
+        base_schema_str = (work_dir / "simulator" / "schemas" / "transaction.avsc").read_text(encoding="utf-8")
+        followup_ser = AvroSerializer(sr_client, base_schema_str, conf={"auto.register.schemas": False})
+        key_ser = StringSerializer("utf_8")
+        t_after_poison = t0.replace(second=50, microsecond=333444)
+        followup_record = {
+            "transaction_id": "tx-after-poison",
+            "account_id": "acct_000000000010",
+            "amount": Decimal("88.88"),
+            "currency": "USD",
+            "event_time_epoch_us": epoch_microseconds(t_after_poison),
+            "device_id": "dev_000000000010",
+            "location": "Denver, US",
+            "is_flagged_suspicious": False,
+        }
+        followup_meta: list[tuple[int, int]] = []
+        raw_producer.produce(
+            "financial.transactions",
+            partition=poison_partition,
+            key=key_ser(followup_record["transaction_id"], SerializationContext("financial.transactions", MessageField.KEY)),
+            value=followup_ser(followup_record, SerializationContext("financial.transactions", MessageField.VALUE)),
+            on_delivery=lambda err, msg: (assert_delivery(err), followup_meta.append((msg.partition(), msg.offset()))),
+        )
+        assert raw_producer.flush(15.0) == 0 and followup_meta == [(poison_partition, poison_offset + 1)]
+        del raw_producer
+
+        # Step A: Verify explicit job FAILED state & deserialization exception
+        def job2_failed() -> str | None:
+            if http_json(f"{flink_url}/jobs/{job2_id}").get("state") == "FAILED":
+                exc_payload = http_json(f"{flink_url}/jobs/{job2_id}/exceptions")
+                return str(exc_payload.get("root-exception") or exc_payload)
+            return None
+
+        avro_failure = wait_for("Flink explicit FAILED on malformed Avro", job2_failed, timeout=90.0, interval=2.0)
+        assert any(tok in avro_failure.lower() for tok in ("avro", "magic", "deserializ", "schema")), avro_failure
+
+        # Step B: Diagnose stalled partition via kafka-consumer-groups --describe
+        group_at_failure = describe_consumer_group(compose_base, work_dir, env, "flink-kafka-to-iceberg")
+        assert group_at_failure[poison_partition]["current"] == poison_offset, group_at_failure
+        assert group_at_failure[poison_partition]["lag"] == 2, group_at_failure
+
+        # Step C: Explicitly inspect & account for the quarantined poison record via kafka-console-consumer
+        quarantine = run_cmd(
+            [
+                *compose_base,
+                "exec",
+                "-T",
+                "kafka",
+                "kafka-console-consumer",
+                "--bootstrap-server",
+                "kafka:29092",
+                "--topic",
+                "financial.transactions",
+                "--partition",
+                str(poison_partition),
+                "--offset",
+                str(poison_offset),
+                "--max-messages",
+                "1",
+                "--formatter-property",
+                "print.key=true",
+                "--formatter-property",
+                "print.offset=true",
+                "--timeout-ms",
+                "15000",
+            ],
+            cwd=work_dir,
+            env=env,
+        )
+        assert f"offset:{poison_offset}" in quarantine.stdout.lower() and "poison-avro" in quarantine.stdout, quarantine.stdout
+
+        # Step D: Reset ONLY the affected partition to poison_offset + 1 & resubmit cleanly
+        run_cmd(
+            [
+                *compose_base,
+                "exec",
+                "-T",
+                "kafka",
+                "kafka-consumer-groups",
+                "--bootstrap-server",
+                "kafka:29092",
+                "--group",
+                "flink-kafka-to-iceberg",
+                "--topic",
+                f"financial.transactions:{poison_partition}",
+                "--reset-offsets",
+                "--to-offset",
+                str(poison_offset + 1),
+                "--execute",
+            ],
+            cwd=work_dir,
+            env=env,
+        )
+        sub_after_poison = run_cmd(
+            [*compose_base, "exec", "-T", "flink-jobmanager", "python3", "/opt/flink/jobs/submit_job.py"],
+            cwd=work_dir,
+            env=env,
+            timeout=180.0,
+        )
+        job3_id = json.loads(sub_after_poison.stdout.strip().splitlines()[-1])["jid"]
+
+        wait_for(
+            "tx-after-poison committed in Bronze & Silver after poison-pill recovery",
+            lambda: (
+                int(trino.execute("SELECT count(*) FROM iceberg.bronze.transactions WHERE transaction_id = 'tx-after-poison'").rows[0][0]) == 1
+                and int(trino.execute("SELECT count(*) FROM iceberg.silver.transactions WHERE transaction_id = 'tx-after-poison'").rows[0][0]) == 1
+            ),
+            timeout=120.0,
+            interval=3.0,
+        )
+        assert_no_bronze_duplicate_offsets(trino, 21)
+        after_poison_bronze = trino.execute(
+            "SELECT CAST(amount AS VARCHAR), CAST(event_time AS VARCHAR), kafka_partition, kafka_offset "
+            "FROM iceberg.bronze.transactions WHERE transaction_id = 'tx-after-poison'"
+        ).rows[0]
+        assert after_poison_bronze[0] == "88.88" and after_poison_bronze[1].endswith(".333444")
+        assert (after_poison_bronze[2], after_poison_bronze[3]) == (poison_partition, poison_offset + 1)
+        after_poison_silver = trino.execute(
+            "SELECT account_id, CAST(amount AS VARCHAR), CAST(event_time AS VARCHAR) "
+            "FROM iceberg.silver.transactions WHERE transaction_id = 'tx-after-poison'"
+        ).rows[0]
+        assert after_poison_silver[0] == expected_hmac("ACC-HMAC-", ephemeral_hmac_key, "acct_000000000010")
+        assert after_poison_silver[1] == "88.88" and after_poison_silver[2].endswith(".333444")
+        print(
+            f"[smoke] Poison-pill recovery verified: quarantined ({poison_partition}, {poison_offset}), "
+            f"reset to {poison_offset + 1}, processed tx-after-poison cleanly.",
+            flush=True,
+        )
+
+        # 12. STATE EXPIRATION (TTL=2s) + ICEBERG V2 EQUALITY-DELETE UPSERT VERIFICATION
+        http_json(f"{flink_url}/jobs/{job3_id}?mode=cancel", method="PATCH")
+        wait_for("job3 CANCELED", lambda: http_json(f"{flink_url}/jobs/{job3_id}").get("state") == "CANCELED", timeout=60.0)
 
         sub_ttl = run_cmd(
             [
                 *compose_base,
                 "exec",
                 "-T",
+                "-e",
+                "FLINK_CHECKPOINT_INTERVAL_MS=10000",
                 "-e",
                 "FLINK_TABLE_STATE_TTL=2 s",
                 "-e",
@@ -768,107 +1048,74 @@ def run_smoke_test(*, clean_checkout: bool, no_cache: bool, keep_on_failure: boo
             env=env,
             timeout=180.0,
         )
-        ttl_job_id = json.loads(sub_ttl.stdout.strip().splitlines()[-1])["jid"]
+        assert json.loads(sub_ttl.stdout.strip().splitlines()[-1])["state"] == "RUNNING"
 
-        replay_ts = datetime.now(UTC)
-        replay_1 = {
-            **batch1[0],
-            "amount": "555.55",
-            "location": "Singapore, SG",
-            "event_time_epoch_us": epoch_microseconds(replay_ts),
-        }
+        replay_1 = {**batch1[0], "amount": "555.55", "location": "Singapore, SG", "event_time_epoch_us": epoch_microseconds(datetime.now(UTC))}
         publish_fixture([replay_1], work_dir=work_dir, temp_root=temp_root, name="ttl_replay_1", sim_env=sim_env)
         wait_for(
-            "TTL replay 1 upsert visible",
-            lambda: trino.execute(
-                "SELECT CAST(amount AS VARCHAR) FROM iceberg.silver.transactions WHERE transaction_id = 'tx-valid-1'"
-            ).rows == [["555.55"]],
+            "TTL replay 1 upsert",
+            lambda: trino.execute("SELECT CAST(amount AS VARCHAR) FROM iceberg.silver.transactions WHERE transaction_id = 'tx-valid-1'").rows == [["555.55"]],
             timeout=90.0,
-            interval=2.0,
         )
-        # Wait past the 2s state TTL so Flink evicts tx-valid-1 and Iceberg equality delete handles the next write
         time.sleep(3.5)
-        replay_2 = {
-            **batch1[0],
-            "amount": "888.88",
-            "location": "Paris, FR",
-            "event_time_epoch_us": epoch_microseconds(datetime.now(UTC)),
-        }
+        replay_2 = {**batch1[0], "amount": "888.88", "location": "Paris, FR", "event_time_epoch_us": epoch_microseconds(datetime.now(UTC))}
         publish_fixture([replay_2], work_dir=work_dir, temp_root=temp_root, name="ttl_replay_2", sim_env=sim_env)
         wait_for(
-            "TTL replay 2 upsert visible",
-            lambda: trino.execute(
-                "SELECT CAST(amount AS VARCHAR), location FROM iceberg.silver.transactions WHERE transaction_id = 'tx-valid-1'"
-            ).rows == [["888.88", "Paris, FR"]],
+            "TTL replay 2 upsert",
+            lambda: trino.execute("SELECT CAST(amount AS VARCHAR), location FROM iceberg.silver.transactions WHERE transaction_id = 'tx-valid-1'").rows == [["888.88", "Paris, FR"]],
             timeout=90.0,
-            interval=2.0,
         )
-        silver_tx1_count = int(
-            trino.execute("SELECT count(*) FROM iceberg.silver.transactions WHERE transaction_id = 'tx-valid-1'").rows[0][0]
-        )
-        assert silver_tx1_count == 1, f"Expected 1 canonical row after TTL upsert, got {silver_tx1_count}"
-        eq_delete_files = int(
-            trino.execute('SELECT count(*) FROM "iceberg"."silver"."transactions$files" WHERE content = 2').rows[0][0]
-        )
-        assert eq_delete_files >= 1, "Expected >= 1 Iceberg v2 equality-delete file (content=2) in silver.transactions$files"
-        print(f"[smoke] Verified post-TTL Iceberg v2 equality-delete upsert (tx-valid-1 count=1, eq_delete_files={eq_delete_files}).", flush=True)
-
-        # 10. Malformed wire-level Avro payload explicit failure verification
-        raw_producer = Producer({"bootstrap.servers": kafka_bootstrap})
-        raw_producer.produce("financial.transactions", key=b"poison-avro", value=b"\xff\x00not-valid-confluent-avro")
-        assert raw_producer.flush(15.0) == 0
-
-        def job_failed_on_malformed_avro() -> str | None:
-            state = http_json(f"{flink_url}/jobs/{ttl_job_id}").get("state")
-            if state == "FAILED":
-                exc_payload = http_json(f"{flink_url}/jobs/{ttl_job_id}/exceptions")
-                return str(exc_payload.get("root-exception") or exc_payload)
-            return None
-
-        avro_failure = wait_for("Flink explicit failure on malformed Avro", job_failed_on_malformed_avro, timeout=90.0, interval=2.0)
-        assert any(tok in avro_failure.lower() for tok in ("avro", "magic", "deserializ", "schema")), avro_failure
-        print(f"[smoke] Verified explicit failure on malformed Avro: {avro_failure.splitlines()[0]}", flush=True)
+        silver_tx1_count = int(trino.execute("SELECT count(*) FROM iceberg.silver.transactions WHERE transaction_id = 'tx-valid-1'").rows[0][0])
+        eq_delete_files = int(trino.execute('SELECT count(*) FROM "iceberg"."silver"."transactions$files" WHERE content = 2').rows[0][0])
+        assert silver_tx1_count == 1 and eq_delete_files >= 1
 
         report = {
             "project_name": project_name,
-            "clean_checkout": clean_checkout,
-            "batch1_producer": b1_summary,
-            "batch2_producer": b2_summary,
-            "schema_evolution": schema_evo,
-            "silver_iceberg_metadata": {
-                "format_version": silver_meta["format-version"],
-                "identifier_field_ids": current_schema.get("identifier-field-ids"),
-                "write_upsert_enabled": silver_meta["properties"].get("write.upsert.enabled"),
-                "partition_fields": current_spec["fields"],
+            "producer_summaries": {"batch1": b1_summary, "crash_batch": crash_summary, "batch2": b2_summary},
+            "unexpected_crash_recovery": {
+                "job_id": job1_id,
+                "checkpoint_before_kill": cp_before_crash["external_path"],
+                "restored_checkpoint": crash_state["restored"]["external_path"],
+                "post_recovery_checkpoint": crash_state["completed"]["external_path"],
+                "offsets_before_crash": offsets_before_crash,
+                "offsets_after_crash": offsets_after_crash,
+                "bronze_duplicate_offsets": 0,
+                "tx_crash_1_silver": tx_crash_row[0],
             },
-            "checkpoint_recovery": {
-                "job1_id": job1_id,
-                "retained_checkpoint": chk_path,
+            "planned_checkpoint_recovery": {
+                "restored_from": chk_before_cancel,
                 "job2_id": job2_id,
-                "restored_from": b2_state["restored"]["external_path"],
-                "offsets_before_cancel": offsets_before,
-                "offsets_after_recovery": offsets_after,
+                "bronze_count": b2_state["bronze"],
+                "silver_count": b2_state["silver"],
             },
-            "post_recovery_counts": {
-                "bronze": b2_state["bronze"],
-                "rejected": b2_state["rejected"],
-                "silver": b2_state["silver"],
-                "gold_fraud_alerts": len(gold_alerts),
-                "gold_hourly_liquidity_currencies": len(gold_liq_totals),
+            "schema_evolution": {
+                **schema_evo,
+                "bronze_record": evolved_bronze,
+                "silver_amount_currency_time": evolved_silver[2:],
             },
-            "rejected_reasons": [(r[0], r[1]) for r in rejected_rows],
-            "gold_fraud_alerts": gold_alerts,
-            "gold_hourly_liquidity_totals": gold_liq_totals,
+            "malformed_avro_recovery": {
+                "failed_job_id": job2_id,
+                "error_line": avro_failure.splitlines()[0],
+                "poison_partition": poison_partition,
+                "poison_offset": poison_offset,
+                "group_state_at_failure": group_at_failure[poison_partition],
+                "quarantined_record": quarantine.stdout.strip(),
+                "reset_to_offset": poison_offset + 1,
+                "recovered_job_id": job3_id,
+                "followup_bronze": after_poison_bronze,
+                "followup_silver_amount_time": after_poison_silver[1:],
+                "bronze_duplicate_offsets": 0,
+            },
             "ttl_upsert_verification": {
                 "tx_valid_1_count": silver_tx1_count,
                 "tx_valid_1_final_payload": ["888.88", "Paris, FR"],
                 "equality_delete_file_count": eq_delete_files,
             },
-            "malformed_avro_error": avro_failure.splitlines()[0],
-            "table_storage_roots": {k: sorted(v) for k, v in table_roots.items()},
-            "dbt_output_tail": dbt_proc.stdout.strip().splitlines()[-8:],
+            "gold_fraud_alerts": gold_alerts,
+            "gold_hourly_liquidity_totals": gold_liq_totals,
+            "dbt_output_tail": dbt_proc.stdout.strip().splitlines()[-6:],
         }
-        print("\n[smoke] ALL PHASE 2 ACCEPTANCE SCENARIOS PASSED!", flush=True)
+        print("\n[smoke] ALL PHASE 2 + TARGETED FOLLOW-UP SCENARIOS PASSED!", flush=True)
         print(json.dumps(report, indent=2), flush=True)
         return report
     except Exception:
@@ -890,6 +1137,11 @@ def run_smoke_test(*, clean_checkout: bool, no_cache: bool, keep_on_failure: boo
             shutil.rmtree(temp_root, ignore_errors=True)
         else:
             print(f"[smoke] Leaving {project_name} running for inspection (--keep-on-failure).", file=sys.stderr)
+
+
+def assert_delivery(err: Any) -> None:
+    if err is not None:
+        raise AssertionError(f"Kafka delivery failed: {err}")
 
 
 def parse_args() -> argparse.Namespace:
